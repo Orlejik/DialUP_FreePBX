@@ -1,0 +1,329 @@
+<?php
+// Dial Up Importer V02 - FTP/CSV staging.
+// PHP 7.4 compatible. DRY RUN ONLY. No database writes.
+
+if (PHP_SAPI !== 'cli' || $argc !== 2 ||
+    $argv[1] !== '--dry-run') {
+    fwrite(STDERR, "STAGING ONLY. Use --dry-run\n");
+    exit(2);
+}
+
+$config = @parse_ini_file(
+    '/etc/dialup/ftp.ini',
+    false,
+    INI_SCANNER_RAW
+);
+
+if (!is_array($config)) {
+    fwrite(STDERR, "ERROR: Cannot read FTP configuration\n");
+    exit(1);
+}
+
+foreach (['host', 'port', 'username', 'password', 'directory'] as $key) {
+    if (!isset($config[$key]) ||
+        trim((string)$config[$key]) === '') {
+        fwrite(STDERR, "ERROR: Missing FTP setting: $key\n");
+        exit(1);
+    }
+}
+
+$conn = @ftp_connect(
+    $config['host'],
+    (int)$config['port'],
+    10
+);
+
+if (!$conn ||
+    !@ftp_login(
+        $conn,
+        $config['username'],
+        $config['password']
+    )) {
+    fwrite(STDERR, "ERROR: FTP connection/login failed\n");
+    exit(1);
+}
+
+unset($config['password']);
+
+ftp_pasv($conn, true);
+
+$base = rtrim($config['directory'], '/');
+
+$folders = @ftp_nlist(
+    $conn,
+    $base === '' ? '/' : $base
+);
+
+if ($folders === false) {
+    ftp_close($conn);
+    fwrite(STDERR, "ERROR: Cannot list FTP directory\n");
+    exit(1);
+}
+
+function dialupV02CsvPreview(
+    string $path,
+    string $source
+): int {
+    $fp = fopen($path, 'rb');
+
+    if (!$fp) {
+        throw new RuntimeException('Cannot open CSV');
+    }
+
+    try {
+        $first = null;
+
+        while (($line = fgets($fp)) !== false) {
+            if (trim($line) !== '') {
+                $first = $line;
+                break;
+            }
+        }
+
+        if ($first === null) {
+            throw new RuntimeException('Empty CSV');
+        }
+
+        $sep = null;
+
+        foreach ([';', ',', "\t"] as $candidate) {
+            if (count(str_getcsv($first, $candidate)) === 2) {
+                $sep = $candidate;
+                break;
+            }
+        }
+
+        if ($sep === null) {
+            throw new RuntimeException(
+                'Expected 2 CSV columns separated by ; , or TAB'
+            );
+        }
+
+        rewind($fp);
+
+        $count = 0;
+        $record = 0;
+
+        while (($fields = fgetcsv($fp, 65536, $sep)) !== false) {
+            $record++;
+
+            if ($fields === [null] ||
+                (count($fields) === 1 &&
+                 trim((string)$fields[0]) === '')) {
+                continue;
+            }
+
+            if (count($fields) !== 2) {
+                throw new RuntimeException(
+                    "Record $record: expected 2 columns"
+                );
+            }
+
+            $event = preg_replace(
+                '/^\xEF\xBB\xBF/',
+                '',
+                trim((string)$fields[0])
+            );
+
+            $phone = trim((string)$fields[1]);
+
+            if ($count === 0 &&
+                preg_match(
+                    '/^(event[_ ]?id|id[_ ]?eveniment)$/i',
+                    $event
+                ) &&
+                preg_match(
+                    '/^(phone|telefon|number)$/i',
+                    $phone
+                )) {
+                continue;
+            }
+
+            if (!preg_match('/^[0-9]{1,64}$/D', $event)) {
+                throw new RuntimeException(
+                    "Record $record: invalid Event ID"
+                );
+            }
+
+            if (
+                preg_match('/^\+373([0-9]{8})$/D', $phone, $m) ||
+                preg_match('/^373([0-9]{8})$/D', $phone, $m)
+            ) {
+                $phone = '0' . $m[1];
+            }
+
+            if (!preg_match('/^0[0-9]{8}$/D', $phone)) {
+                throw new RuntimeException(
+                    "Record $record: invalid Moldova phone"
+                );
+            }
+
+            $sourceRow = $source . '#' . $record;
+
+            if (strlen($sourceRow) > 190) {
+                throw new RuntimeException(
+                    "Record $record: source key too long"
+                );
+            }
+
+            $count++;
+
+            if ($count > 100000) {
+                throw new RuntimeException(
+                    'CSV exceeds 100000 Jobs'
+                );
+            }
+        }
+
+        if ($count === 0) {
+            throw new RuntimeException(
+                'No valid Jobs in CSV'
+            );
+        }
+
+        return $count;
+
+    } finally {
+        fclose($fp);
+    }
+}
+
+$found = 0;
+$ready = 0;
+$waiting = 0;
+$errors = 0;
+
+foreach ($folders as $folderPath) {
+
+    $folder = basename(
+        rtrim((string)$folderPath, '/')
+    );
+
+    if (!preg_match(
+        '/^DU_GR_([0-9]{2,10})$/D',
+        $folder
+    )) {
+        continue;
+    }
+
+    $dir = $base . '/' . $folder;
+    $files = @ftp_nlist($conn, $dir);
+
+    if ($files === false) {
+        echo "WARNING: Cannot list $folder\n";
+        $errors++;
+        continue;
+    }
+
+    foreach ($files as $filePath) {
+
+        $name = basename((string)$filePath);
+
+        if (!preg_match(
+            '/^([0-9]{4})([.,])([0-9]{2})\2([0-9]{2})_([0-9]{1,40})\.csv$/D',
+            $name,
+            $m
+        )) {
+            continue;
+        }
+
+        $date = $m[1] . '-' . $m[3] . '-' . $m[4];
+
+        $dateObj = DateTimeImmutable::createFromFormat(
+            '!Y-m-d',
+            $date
+        );
+
+        $source = $folder . '/' . $name;
+        $found++;
+
+        if (!$dateObj ||
+            $dateObj->format('Y-m-d') !== $date) {
+            echo "INVALID DATE: $source\n";
+            $errors++;
+            continue;
+        }
+
+        $remote = $dir . '/' . $name;
+
+        $size = @ftp_size($conn, $remote);
+        $mtime = @ftp_mdtm($conn, $remote);
+
+        if ($size < 1 ||
+            $size > 52428800 ||
+            $mtime <= 0) {
+            echo "SKIP (invalid FTP metadata): $source\n";
+            $waiting++;
+            continue;
+        }
+
+        // Do not process freshly uploaded files.
+        if (time() - $mtime < 120) {
+            echo "WAIT (file too recent): $source\n";
+            $waiting++;
+            continue;
+        }
+
+        $tmp = tempnam(
+            sys_get_temp_dir(),
+            'dialup_v02_'
+        );
+
+        if ($tmp === false) {
+            echo "ERROR: Cannot create temporary file\n";
+            $errors++;
+            continue;
+        }
+
+        try {
+            if (!@ftp_get(
+                $conn,
+                $tmp,
+                $remote,
+                FTP_BINARY
+            )) {
+                throw new RuntimeException(
+                    'FTP download failed'
+                );
+            }
+
+            if (@ftp_size($conn, $remote) !== $size ||
+                @ftp_mdtm($conn, $remote) !== $mtime) {
+                throw new RuntimeException(
+                    'FTP file changed during download'
+                );
+            }
+
+            $rows = dialupV02CsvPreview(
+                $tmp,
+                $source
+            );
+
+            echo "READY: queue={$folder} " .
+                 "date={$date} " .
+                 "rows={$rows} " .
+                 "file={$name}\n";
+
+            $ready++;
+
+        } catch (Throwable $e) {
+            echo "INVALID: $source: " .
+                 $e->getMessage() . "\n";
+            $errors++;
+
+        } finally {
+            @unlink($tmp);
+        }
+    }
+}
+
+ftp_close($conn);
+
+echo "V02 DRY RUN: " .
+     "files=$found " .
+     "ready=$ready " .
+     "waiting=$waiting " .
+     "errors=$errors; " .
+     "JOBS CREATED=0\n";
+
+exit($errors === 0 ? 0 : 1);

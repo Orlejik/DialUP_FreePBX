@@ -1,0 +1,5 @@
+# DIAL UP FTP RECOVERY V03 - STAGED, NOT ACTIVE
+# Separate from existing stale-call recovery monitor.
+SHELL=/bin/sh
+PATH=/usr/bin:/bin
+*/5 * * * * asterisk /usr/bin/test ! -e /etc/dialup/enable-importer-v02 && /usr/bin/php /opt/dialup/recovery_runner_v01.php --recover >> /var/log/dialup/recovery-v03.log 2>&1

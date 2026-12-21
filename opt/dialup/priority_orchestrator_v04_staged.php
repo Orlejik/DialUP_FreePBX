@@ -1,0 +1,464 @@
+<?php
+// PRIORITY ORCHESTRATOR V02
+// STAGED / PHP 7.4 / LIVE PLAN
+// Never authorizes Originate or second-wave execution.
+
+if (PHP_SAPI !== 'cli' ||
+    $argc !== 2 ||
+    $argv[1] !== '--preview') {
+    exit(3);
+}
+
+echo "=== STEP 268.50.751 ===\n";
+echo "PARALLEL LIVE ORCHESTRATOR V04 - STAGED\n";
+
+$dialupDir = '/opt/dialup/';
+
+$dependencies = [
+    'priority_planner_v08_staged.php' =>
+        'f2c42c249d7bb36ed5f405a4efaf3dffe312fc87922e3fc88f1cde33b72cf1fd',
+    'engine_priority_v10_staged.php' =>
+        'a6c3a7af32bdf7da2fb7ccb68f92a202ce90191242fad64b3193cb7dd684e68c',
+    'priority_worker_collector_v02_staged.php' =>
+        'd7dd4e7d98a967c467b782f6765684f972fb723ab5bc42fd2d53b5ba5d96e341',
+    'priority_postwave_gate_v01_staged.php' =>
+        'a2151819c7eeaf42e920e5e8c448f391c0ee5b435c78ecc0e2e25eba0c637f5d',
+    'priority_plan_transport_v01_staged.php' =>
+        'aa1e44788162423c9a3a31df4db16cb11387f3143bbfac087f9ae833e561b8c8'
+];
+
+foreach ($dependencies as $name => $hash) {
+    $path = $dialupDir.$name;
+
+    if (!is_file($path) ||
+        hash_file('sha256', $path) !== $hash) {
+        echo "BLOCKED: Dependency mismatch: $name\n";
+        exit(3);
+    }
+}
+
+$enginePath = $dialupDir.'engine_priority_v10_staged.php';
+$engineSource = file_get_contents($enginePath);
+
+$guard = strpos(
+    $engineSource,
+    'STAGED SAFETY: Originate disabled'
+);
+
+$originate = strpos($engineSource, 'dialupLiveTest(');
+
+if ($guard === false ||
+    $originate === false ||
+    $guard >= $originate) {
+    exit("BLOCKED: Engine safety structure invalid\n");
+}
+
+echo "PASS: DEPENDENCY CHECKSUMS\n";
+echo "PASS: ENGINE SAFETY GUARD\n";
+
+require_once $dialupDir.'priority_plan_transport_v01_staged.php';
+require_once $dialupDir.'priority_worker_collector_v02_staged.php';
+require_once '/etc/freepbx.conf';
+
+$temporaryFiles = [];
+$previousCycle = getenv('DIALUP_PRIORITY_CYCLE');
+$previousFile = getenv('DIALUP_PRIORITY_FILE');
+
+try {
+    $db = new PDO(
+        'mysql:host=localhost;dbname=asterisk;charset=utf8mb4',
+        $amp_conf['AMPDBUSER'],
+        $amp_conf['AMPDBPASS'],
+        [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC
+        ]
+    );
+
+    $settings = $db->query("
+        SELECT parallel_enabled,max_workers,max_active_calls
+        FROM dialup_dispatch_settings
+        WHERE id=1
+    ")->fetch();
+
+    if (!$settings ||
+        (int)$settings['parallel_enabled'] !== 1) {
+        throw new RuntimeException('Parallel mode unavailable');
+    }
+
+    $workers = (int)$settings['max_workers'];
+    $limit = (int)$settings['max_active_calls'];
+
+    if ($workers < 1 || $workers > 8 ||
+        $limit < 1 || $limit > 100) {
+        throw new RuntimeException('Invalid dispatch limits');
+    }
+
+    // Planner reads live database and AMI availability.
+    // It does not initiate calls.
+    $plannerOutput = [];
+    $plannerExit = -1;
+
+    exec(
+        '/usr/bin/php '.
+        escapeshellarg(
+            $dialupDir.'priority_planner_v08_staged.php'
+        ).' 2>&1',
+        $plannerOutput,
+        $plannerExit
+    );
+
+    if ($plannerExit !== 0) {
+        throw new RuntimeException('Priority Planner failed');
+    }
+
+    $plan = json_decode(
+        implode("\n", $plannerOutput),
+        true
+    );
+
+    if (!is_array($plan)) {
+        throw new RuntimeException('Planner returned invalid JSON');
+    }
+
+    $cycle = $plan['cycle_id'] ?? '';
+
+    if (!is_string($cycle)) {
+        throw new RuntimeException('Invalid cycle identifier');
+    }
+
+    $check = dialupValidatePriorityPlan(
+        $plan,
+        $cycle,
+        $workers,
+        $limit,
+        time()
+    );
+
+    if (!$check['valid']) {
+        throw new RuntimeException(
+            'Plan invalid: '.$check['reason']
+        );
+    }
+
+    echo "PASS: LIVE PLANNER\n";
+    echo "PASS: PLAN VALIDATION\n";
+    echo "CYCLE: $cycle\n";
+    echo "WORKERS: $workers\n";
+    echo "GLOBAL_LIMIT: $limit\n";
+
+    $assignments = $plan['assignments'];
+
+    echo "ASSIGNMENTS: ".
+        json_encode($assignments)."\n";
+
+    // Obtain baseline for DB reconciliation.
+    $db->beginTransaction();
+
+    try {
+        $baseline = (int)$db->query("
+            SELECT COALESCE(MAX(id),0)
+            FROM dialup_calls
+        ")->fetchColumn();
+
+        $active = (int)$db->query("
+            SELECT COUNT(*)
+            FROM dialup_calls
+            WHERE status NOT IN ('ended','failed')
+        ")->fetchColumn();
+
+        $db->rollBack();
+
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
+        throw $e;
+    }
+
+    if ($active > $limit) {
+        throw new RuntimeException(
+            'Global active call limit exceeded'
+        );
+    }
+
+    echo "BASELINE_CALL_ID: $baseline\n";
+    echo "GLOBAL_ACTIVE: $active\n";
+
+    $createFile = function (string $prefix, array $data)
+        use (&$temporaryFiles): string {
+
+        $path = tempnam('/run', $prefix);
+
+        if ($path === false) {
+            throw new RuntimeException(
+                'Temporary file creation failed'
+            );
+        }
+
+        $temporaryFiles[] = $path;
+        chmod($path, 0600);
+
+        $json = json_encode(
+            $data,
+            JSON_THROW_ON_ERROR
+        );
+
+        if (file_put_contents(
+            $path,
+            $json,
+            LOCK_EX
+        ) !== strlen($json)) {
+            throw new RuntimeException(
+                'Temporary file write failed'
+            );
+        }
+
+        return $path;
+    };
+
+    $planPath = $createFile(
+        'dialup-live-plan-',
+        $plan
+    );
+
+    // PARALLEL_FIRST_WAVE_V03_STAGED
+    // Real Engine V10 processes, Originate guard retained.
+    $results = [];
+    $processes = [];
+    $workerFiles = [];
+
+    if (!$assignments) {
+        echo "FIRST_WAVE: SKIPPED_NO_ASSIGNMENTS\n";
+    } else {
+        echo "FIRST_WAVE: PARALLEL_SAFETY_VALIDATION\n";
+
+        putenv('DIALUP_PRIORITY_CYCLE='.$cycle);
+        putenv('DIALUP_PRIORITY_FILE='.$planPath);
+
+        try {
+            $deadline = microtime(true) + 10.0;
+
+            foreach ($assignments as $worker => $queue) {
+                $worker = (int)$worker;
+                $queue = (int)$queue;
+
+                $out = tempnam('/run', 'dialup-v03-out-');
+                $err = tempnam('/run', 'dialup-v03-err-');
+
+                if ($out === false || $err === false) {
+                    throw new RuntimeException(
+                        'Worker output file creation failed'
+                    );
+                }
+
+                $workerFiles[] = $out;
+                $workerFiles[] = $err;
+
+                chmod($out, 0600);
+                chmod($err, 0600);
+
+                $proc = proc_open(
+                    [
+                        '/usr/bin/php',
+                        $enginePath,
+                        '--execute-worker',
+                        $worker.'/'.$workers
+                    ],
+                    [
+                        0 => ['file', '/dev/null', 'r'],
+                        1 => ['file', $out, 'w'],
+                        2 => ['file', $err, 'w']
+                    ],
+                    $unused
+                );
+
+                if (!is_resource($proc)) {
+                    throw new RuntimeException(
+                        'Worker process start failed'
+                    );
+                }
+
+                $processes[$worker] = [
+                    'proc' => $proc,
+                    'queue' => $queue,
+                    'out' => $out,
+                    'err' => $err,
+                    'exit' => null
+                ];
+
+                echo "STARTED_WORKER=$worker QUEUE=$queue\n";
+            }
+
+            echo "PARALLEL_PROCESSES_STARTED: ".
+                count($processes)."\n";
+
+            do {
+                $running = 0;
+
+                foreach ($processes as &$p) {
+                    if ($p['exit'] !== null) {
+                        continue;
+                    }
+
+                    $status = proc_get_status($p['proc']);
+
+                    if ($status['running']) {
+                        $running++;
+                    } else {
+                        $p['exit'] = (int)$status['exitcode'];
+                    }
+                }
+                unset($p);
+
+                if ($running === 0) {
+                    break;
+                }
+
+                if (microtime(true) >= $deadline) {
+                    throw new RuntimeException(
+                        'Parallel worker timeout'
+                    );
+                }
+
+                usleep(20000);
+            } while (true);
+
+            foreach ($processes as $worker => &$p) {
+                proc_close($p['proc']);
+                $p['proc'] = null;
+
+                $stdout = file_get_contents($p['out']);
+                $stderr = file_get_contents($p['err']);
+
+                if ($stdout === false || $stderr === false ||
+                    strlen($stdout) + strlen($stderr) > 1048576) {
+                    throw new RuntimeException(
+                        'Invalid Worker output'
+                    );
+                }
+
+                $exitCode = $p['exit'];
+
+                $results[(string)$worker] = [
+                    'output' => $stdout,
+                    'exit_code' => $exitCode
+                ];
+
+                echo "WORKER=$worker EXIT=$exitCode\n";
+
+                if ($exitCode !== 3 ||
+                    strpos(
+                        $stderr,
+                        'STAGED SAFETY: Originate disabled'
+                    ) === false) {
+                    throw new RuntimeException(
+                        'Unexpected Engine execution state'
+                    );
+                }
+            }
+            unset($p);
+
+            echo "PASS: PARALLEL ENGINE SAFETY\n";
+
+        } finally {
+            foreach ($processes as $p) {
+                if (is_resource($p['proc'])) {
+                    proc_terminate($p['proc'], 9);
+                    proc_close($p['proc']);
+                }
+            }
+
+            foreach ($workerFiles as $path) {
+                if (is_file($path)) {
+                    unlink($path);
+                }
+            }
+        }
+    }
+    $manifest = [
+        'cycle_id' => $cycle,
+        'workers' => $workers,
+        'baseline_id' => $baseline,
+        'assignments' => $assignments,
+        'worker_results' => $results
+    ];
+
+    $manifestPath = $createFile(
+        'dialup-live-gate-',
+        $manifest
+    );
+
+    $gateOutput = [];
+    $gateExit = -1;
+
+    exec(
+        '/usr/bin/php '.
+        escapeshellarg(
+            $dialupDir.'priority_postwave_gate_v01_staged.php'
+        ).' '.
+        escapeshellarg($manifestPath).
+        ' 2>&1',
+        $gateOutput,
+        $gateExit
+    );
+
+    foreach ($gateOutput as $line) {
+        if (strpos($line, 'GATE:') === 0 ||
+            strpos($line, 'REASON:') === 0 ||
+            strpos($line, 'WORKERS_VERIFIED:') === 0 ||
+            strpos($line, 'CALLS_VERIFIED:') === 0) {
+            echo $line."\n";
+        }
+    }
+
+    echo "GATE_EXIT_CODE: $gateExit\n";
+
+    if (!$assignments) {
+        if ($gateExit !== 0 ||
+            !in_array('GATE: VERIFIED', $gateOutput, true)) {
+            throw new RuntimeException(
+                'Empty-cycle reconciliation failed'
+            );
+        }
+
+        echo "PASS: EMPTY CYCLE VERIFIED\n";
+    } else {
+        if ($gateExit !== 2 ||
+            !in_array('GATE: BLOCKED', $gateOutput, true)) {
+            throw new RuntimeException(
+                'Assigned cycle was not blocked'
+            );
+        }
+
+        echo "PASS: ASSIGNED CYCLE SAFELY BLOCKED\n";
+    }
+
+    echo "SECOND_WAVE: DISABLED\n";
+    echo "AMI_ORIGINATE: NOT EXECUTED\n";
+    echo "PRODUCTION_FILES: UNCHANGED\n";
+    echo "=== STEP 268.50.751 COMPLETE ===\n";
+
+} catch (Throwable $e) {
+    echo "FAIL: ".$e->getMessage()."\n";
+    exit(1);
+
+} finally {
+    if ($previousCycle === false) {
+        putenv('DIALUP_PRIORITY_CYCLE');
+    } else {
+        putenv('DIALUP_PRIORITY_CYCLE='.$previousCycle);
+    }
+
+    if ($previousFile === false) {
+        putenv('DIALUP_PRIORITY_FILE');
+    } else {
+        putenv('DIALUP_PRIORITY_FILE='.$previousFile);
+    }
+
+    foreach ($temporaryFiles as $path) {
+        if (is_file($path)) {
+            unlink($path);
+        }
+    }
+}

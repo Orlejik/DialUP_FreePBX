@@ -1,0 +1,597 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+ulimit -c 0
+
+echo "=== PRIVATE DIALUP DATABASE HARNESS V01 ==="
+
+systemctl is-active --quiet dialup-scheduler.service
+
+if [ -e /opt/dialup/priority_cycle_v23_state_staged.json ] ||
+   [ -L /opt/dialup/priority_cycle_v23_state_staged.json ]; then
+    echo "BLOCKED: REAL JOURNAL EXISTS"
+    exit 3
+fi
+
+unshare --mount --net --uts --ipc --pid --fork /bin/bash <<'SANDBOX'
+set -euo pipefail
+umask 077
+ulimit -c 0
+
+DB_PID=""
+
+cleanup() {
+    if [ -n "$DB_PID" ] && kill -0 "$DB_PID" 2>/dev/null; then
+        timeout -k 1s 5s /usr/bin/mysqladmin \
+            --no-defaults \
+            --protocol=socket \
+            --socket=/run/dialup-private-db/mysql.sock \
+            --user=root shutdown >/dev/null 2>&1 || true
+
+        if kill -0 "$DB_PID" 2>/dev/null; then
+            kill "$DB_PID" 2>/dev/null || true
+        fi
+
+        wait "$DB_PID" 2>/dev/null || true
+    fi
+}
+
+trap cleanup EXIT
+
+mount --make-rprivate /
+
+mount -t tmpfs -o size=256m,mode=0755 tmpfs /run
+mount -t tmpfs -o size=48m,mode=1777 tmpfs /tmp
+mount -t tmpfs -o size=16m,mode=0755 tmpfs /var/lib/mysql
+
+for path in \
+    /var/lib/asterisk \
+    /var/spool/asterisk \
+    /var/log/asterisk; do
+
+    if [ -d "$path" ] && [ ! -L "$path" ]; then
+        mount -t tmpfs -o size=16m,mode=0755 tmpfs "$path"
+    fi
+done
+
+echo "PASS: PRIVATE FILESYSTEMS"
+
+echo
+echo "=== PRIVATE PHP RUNTIME ==="
+
+cat > /run/private-php.ini <<'INI861'
+[PHP]
+engine = On
+display_errors = On
+log_errors = Off
+error_reporting = E_ALL
+date.timezone = Europe/Chisinau
+memory_limit = 128M
+max_execution_time = 30
+extension_dir = "/usr/lib64/php/modules"
+extension = json.so
+extension = pdo.so
+extension = mysqlnd.so
+extension = pdo_mysql.so
+pdo_mysql.default_socket = /var/lib/mysql/mysql.sock
+INI861
+
+mount --bind /run/private-php.ini /etc/php.ini
+mount -t tmpfs -o size=4m,mode=0755 tmpfs /etc/php.d
+
+/usr/bin/php -r '
+if (
+    !function_exists("json_encode") ||
+    !in_array("mysql", PDO::getAvailableDrivers(), true)
+) {
+    exit(6);
+}
+echo "PASS: PRIVATE JSON AND PDO RUNTIME\n";
+'
+
+echo
+echo "=== PRIVATE PLANNER DEPENDENCIES ==="
+
+COPY=/run/private-planner-source
+mkdir -p "$COPY"
+
+for name in \
+    priority_planner_v09_staged.php \
+    priority_dispatch_plan_v03_staged.php \
+    priority_allocation_v02_staged.php \
+    priority_plan_transport_v01_staged.php; do
+
+    test -f "/opt/dialup/$name"
+    test ! -L "/opt/dialup/$name"
+
+    cp "/opt/dialup/$name" "$COPY/$name"
+done
+
+mount -t tmpfs -o size=32m,mode=0755 tmpfs /opt/dialup
+cp "$COPY"/*.php /opt/dialup/
+
+cat > "$COPY/freepbx.conf" <<'CONFIG861'
+<?php
+$amp_conf = [
+    'AMPDBUSER' => 'dialup_sandbox',
+    'AMPDBPASS' => 'sandbox-only-26850'
+];
+CONFIG861
+
+mount --bind "$COPY/freepbx.conf" /etc/freepbx.conf
+
+if [ -d /etc/dialup ] && [ ! -L /etc/dialup ]; then
+    mount -t tmpfs -o size=4m,mode=0700 tmpfs /etc/dialup
+fi
+
+cat > /opt/dialup/ami_client.php <<'AMI861'
+<?php
+class DialupAmiClient
+{
+    public function queueStatus($queue)
+    {
+        if ((string)$queue !== '104') {
+            throw new RuntimeException('UNKNOWN_TEST_QUEUE');
+        }
+
+        return [
+            [
+                'Location' => 'Local/10@from-queue/n',
+                'Status' => 1,
+                'InCall' => 0,
+                'Paused' => 0
+            ],
+            [
+                'Location' => 'Local/11@from-queue/n',
+                'Status' => 1,
+                'InCall' => 0,
+                'Paused' => 0
+            ]
+        ];
+    }
+
+    public function extensionState($extension)
+    {
+        if (!in_array((string)$extension, ['10','11'], true)) {
+            throw new RuntimeException('UNKNOWN_EXTENSION');
+        }
+
+        return ['Status' => '0'];
+    }
+
+    public function close()
+    {
+    }
+}
+AMI861
+
+/usr/bin/php -l /opt/dialup/ami_client.php
+
+echo "PASS: COMPLETE PLANNER DEPENDENCIES"
+echo "PASS: PRIVATE FREEPBX CONFIGURATION"
+echo "PASS: MOCK AMI"
+echo "PASS: NETWORK NAMESPACE ISOLATED"
+
+DB=/run/dialup-private-db
+DATA="$DB/data"
+SOCKET="$DB/mysql.sock"
+
+mkdir -p "$DATA"
+chown -R mysql:mysql "$DB"
+chmod 0750 "$DATA"
+
+timeout -k 2s 35s /usr/bin/mysql_install_db \
+    --no-defaults \
+    --user=mysql \
+    --basedir=/usr \
+    --datadir="$DATA" \
+    >"$DB/init.log" 2>&1 || {
+        echo "FAIL: PRIVATE DATABASE INITIALIZATION"
+        tail -n 20 "$DB/init.log"
+        exit 4
+    }
+
+echo "PASS: PRIVATE DATABASE INITIALIZED"
+
+/usr/libexec/mysqld \
+    --no-defaults \
+    --user=mysql \
+    --basedir=/usr \
+    --datadir="$DATA" \
+    --socket="$SOCKET" \
+    --pid-file="$DB/mysql.pid" \
+    --log-error="$DB/mysql-error.log" \
+    --skip-networking \
+    --port=0 \
+    --innodb-buffer-pool-size=16M \
+    --key-buffer-size=8M \
+    >"$DB/server-output.log" 2>&1 &
+
+DB_PID=$!
+
+READY=0
+
+for attempt in $(seq 1 40); do
+    if /usr/bin/mysqladmin \
+        --no-defaults \
+        --protocol=socket \
+        --socket="$SOCKET" \
+        --user=root ping >/dev/null 2>&1; then
+
+        READY=1
+        break
+    fi
+
+    if ! kill -0 "$DB_PID" 2>/dev/null; then
+        break
+    fi
+
+    sleep 0.25
+done
+
+if [ "$READY" -ne 1 ]; then
+    echo "FAIL: PRIVATE DATABASE STARTUP"
+    tail -n 25 "$DB/mysql-error.log" 2>/dev/null || true
+    exit 5
+fi
+
+echo "PASS: PRIVATE MARIADB STARTED"
+
+test -S "$SOCKET"
+test ! -e /var/lib/mysql/mysql.sock
+test ! -L /var/lib/mysql/mysql.sock
+
+ln -s "$SOCKET" /var/lib/mysql/mysql.sock
+
+echo "PASS: PRIVATE DEFAULT MYSQL SOCKET"
+
+echo
+echo "=== CREATE MINIMAL TEST SCHEMA ==="
+
+/usr/bin/mysql \
+    --no-defaults \
+    --protocol=socket \
+    --socket="$SOCKET" \
+    --user=root <<'SQL'
+
+CREATE DATABASE asterisk CHARACTER SET utf8mb4;
+
+CREATE USER 'dialup_sandbox'@'localhost'
+IDENTIFIED BY 'sandbox-only-26850';
+
+GRANT ALL PRIVILEGES ON asterisk.*
+TO 'dialup_sandbox'@'localhost';
+
+CREATE TABLE asterisk.dialup_dispatch_settings (
+    id INT NOT NULL PRIMARY KEY,
+    parallel_enabled TINYINT NOT NULL,
+    max_workers INT NOT NULL,
+    max_active_calls INT NOT NULL
+) ENGINE=InnoDB;
+
+INSERT INTO asterisk.dialup_dispatch_settings
+(id, parallel_enabled, max_workers, max_active_calls)
+VALUES (1, 1, 2, 5);
+
+CREATE TABLE asterisk.dialup_calls (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    status ENUM(
+        'reserved',
+        'originating',
+        'ringing',
+        'client_answered',
+        'agent_connected',
+        'ended',
+        'failed'
+    ) NOT NULL,
+    ended_at DATETIME NULL,
+    updated_at DATETIME NOT NULL
+) ENGINE=InnoDB;
+
+SQL
+
+echo "PASS: MINIMAL DIALUP TEST SCHEMA CREATED"
+
+echo
+echo "=== CREATE PLANNER TEST FIXTURE ==="
+
+/usr/bin/mysql \
+    --no-defaults \
+    --protocol=socket \
+    --socket="$SOCKET" \
+    --user=root <<'SQL861'
+
+ALTER TABLE asterisk.dialup_calls
+ADD COLUMN queue_id INT NOT NULL DEFAULT 104,
+ADD COLUMN job_id BIGINT UNSIGNED NULL;
+
+CREATE TABLE asterisk.dialup_queue_dispatch_settings (
+    queue_id INT PRIMARY KEY,
+    priority INT NOT NULL,
+    max_active_calls INT NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE asterisk.dialup_group_settings (
+    group_id INT PRIMARY KEY,
+    enabled TINYINT NOT NULL,
+    max_attempts_per_day INT NOT NULL,
+    start_day INT NOT NULL,
+    end_day INT NOT NULL,
+    start_time TIME NOT NULL,
+    end_time TIME NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE asterisk.dialup_managed_queues (
+    queue_id INT PRIMARY KEY,
+    is_managed TINYINT NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE asterisk.dialup_jobs (
+    id BIGINT UNSIGNED PRIMARY KEY,
+    group_id INT NOT NULL,
+    status VARCHAR(20) NOT NULL,
+    list_date DATE NOT NULL,
+    attempts_today INT NOT NULL,
+    next_attempt_at DATETIME NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE asterisk.dialup_operator_settings (
+    extension VARCHAR(20) PRIMARY KEY,
+    queue_id INT NOT NULL,
+    enabled TINYINT NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE asterisk.dialup_operator_state (
+    extension VARCHAR(20) PRIMARY KEY
+) ENGINE=InnoDB;
+
+INSERT INTO asterisk.dialup_queue_dispatch_settings
+VALUES (104,10,2);
+
+INSERT INTO asterisk.dialup_group_settings
+VALUES (104,1,3,1,7,'00:00:00','23:59:59');
+
+INSERT INTO asterisk.dialup_managed_queues
+VALUES (104,1);
+
+INSERT INTO asterisk.dialup_jobs
+VALUES
+(200,104,'pending',CURDATE(),0,NULL),
+(201,104,'pending',CURDATE(),0,NULL);
+
+INSERT INTO asterisk.dialup_operator_settings
+VALUES ('10',104,1),('11',104,1);
+
+SQL861
+
+echo "PASS: TWO-WORKER DATABASE FIXTURE"
+
+echo
+echo "=== PHP PDO CONNECTION TEST ==="
+
+/usr/bin/php \
+    -d "pdo_mysql.default_socket=$SOCKET" <<'PHP'
+<?php
+error_reporting(E_ALL);
+
+$amp_conf = [
+    'AMPDBUSER' => 'dialup_sandbox',
+    'AMPDBPASS' => 'sandbox-only-26850'
+];
+
+// Same DSN structure as Orchestrator V26.
+// Explicit private socket is supplied via PHP configuration.
+$db = new PDO(
+    'mysql:host=localhost;dbname=asterisk;charset=utf8mb4',
+    $amp_conf['AMPDBUSER'],
+    $amp_conf['AMPDBPASS'],
+    [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC
+    ]
+);
+
+$datadir = $db->query(
+    'SELECT @@datadir'
+)->fetchColumn();
+
+$network = (int)$db->query(
+    'SELECT @@skip_networking'
+)->fetchColumn();
+
+if (
+    $datadir !== '/run/dialup-private-db/data/' ||
+    $network !== 1
+) {
+    throw new RuntimeException(
+        'BLOCKED: PDO CONNECTION NOT ISOLATED'
+    );
+}
+
+$settings = $db->query("
+    SELECT parallel_enabled,max_workers,max_active_calls
+    FROM dialup_dispatch_settings
+    WHERE id=1
+")->fetch();
+
+if (
+    !$settings ||
+    (int)$settings['parallel_enabled'] !== 1 ||
+    (int)$settings['max_workers'] !== 2 ||
+    (int)$settings['max_active_calls'] !== 5
+) {
+    throw new RuntimeException(
+        'PRIVATE DISPATCH SETTINGS INVALID'
+    );
+}
+
+$calls = (int)$db->query("
+    SELECT COUNT(*) FROM dialup_calls
+")->fetchColumn();
+
+if ($calls !== 0) {
+    throw new RuntimeException(
+        'PRIVATE CALL TABLE NOT EMPTY'
+    );
+}
+
+echo "PASS: V26-COMPATIBLE PDO CONNECTION\n";
+echo "PASS: PDO CONNECTED TO PRIVATE MARIADB\n";
+echo "PASS: TEST DISPATCH SETTINGS\n";
+echo "PASS: ZERO TEST CALLS\n";
+echo "PDO_DATADIR: {$datadir}\n";
+echo "PDO_NETWORKING_DISABLED: YES\n";
+PHP
+
+echo
+
+echo
+echo "=== VERIFY PRIVATE PDO ==="
+
+/usr/bin/php <<'PDO861'
+<?php
+require '/etc/freepbx.conf';
+
+$db = new PDO(
+    'mysql:host=localhost;dbname=asterisk;charset=utf8mb4',
+    $amp_conf['AMPDBUSER'],
+    $amp_conf['AMPDBPASS'],
+    [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+);
+
+$path = $db->query('SELECT @@datadir')->fetchColumn();
+$network = (int)$db->query(
+    'SELECT @@skip_networking'
+)->fetchColumn();
+
+if (
+    $path !== '/run/dialup-private-db/data/' ||
+    $network !== 1
+) {
+    throw new RuntimeException('UNSAFE_DATABASE_CONNECTION');
+}
+
+echo "PASS: PDO PRIVATE DATABASE\n";
+PDO861
+
+echo
+echo "=== EXECUTE REAL PLANNER V09 ==="
+
+RC=0
+
+/usr/bin/timeout -k 2s 20s \
+    /usr/bin/php \
+    /opt/dialup/priority_planner_v09_staged.php \
+    >"$DB/planner.out" \
+    2>"$DB/planner.err" || RC=$?
+
+echo "PLANNER_EXIT_CODE: $RC"
+
+if [ "$RC" -ne 0 ]; then
+    echo "FAIL: PLANNER EXECUTION"
+    sed -n '1,25p' "$DB/planner.out"
+    sed -n '1,35p' "$DB/planner.err"
+    exit 8
+fi
+
+echo
+echo "=== VALIDATE REAL PLANNER RESULT ==="
+
+cat > "$DB/validate-plan.php" <<'VALIDATOR861'
+<?php
+require_once '/opt/dialup/priority_plan_transport_v01_staged.php';
+
+$raw = file_get_contents('/run/dialup-private-db/planner.out');
+$plan = json_decode($raw, true);
+
+if (!is_array($plan) || json_last_error() !== JSON_ERROR_NONE) {
+    throw new RuntimeException('INVALID_PLANNER_JSON');
+}
+
+if (
+    !isset($plan['cycle_id'], $plan['assignments']) ||
+    !is_string($plan['cycle_id']) ||
+    !is_array($plan['assignments'])
+) {
+    throw new RuntimeException('MISSING_PLAN_FIELDS');
+}
+
+$assignments = $plan['assignments'];
+
+if (
+    $plan['version'] !== 1 ||
+    $plan['workers'] !== 2 ||
+    $plan['global_limit'] !== 5 ||
+    count($assignments) !== 2 ||
+    !isset($assignments[0], $assignments[1]) ||
+    $assignments[0] !== 104 ||
+    $assignments[1] !== 104
+) {
+    throw new RuntimeException('INCORRECT_WORKER_ASSIGNMENTS');
+}
+
+$check = dialupValidatePriorityPlan(
+    $plan,
+    $plan['cycle_id'],
+    2,
+    5,
+    time()
+);
+
+if ($check['valid'] !== true) {
+    throw new RuntimeException(
+        'PLAN_VALIDATION_FAILED: '.$check['reason']
+    );
+}
+
+echo "PASS: REAL PLANNER V09\n";
+echo "PASS: TWO WORKER ASSIGNMENTS\n";
+echo "PASS: PLAN TRANSPORT VALIDATION\n";
+echo "WORKER_0_QUEUE: ".$assignments[0]."\n";
+echo "WORKER_1_QUEUE: ".$assignments[1]."\n";
+VALIDATOR861
+
+/usr/bin/php -l "$DB/validate-plan.php"
+/usr/bin/php "$DB/validate-plan.php"
+
+echo
+echo "SANDBOX_PLANNER_RESULT: PASS"
+echo "REAL_AMI_CONNECTIONS: NONE"
+echo "AMI_ORIGINATE: NOT EXECUTED"
+echo "REAL_WORKERS_STARTED: 0"
+echo "=== PRIVATE DATABASE STATUS ==="
+
+/usr/bin/mysql \
+    --no-defaults \
+    --protocol=socket \
+    --socket="$SOCKET" \
+    --user=root \
+    --batch \
+    --skip-column-names \
+    --execute="
+        SELECT 'PRIVATE_DB_VERSION', VERSION();
+        SELECT 'PRIVATE_NETWORK_DISABLED', @@skip_networking;
+    "
+
+echo
+echo "SANDBOX_DATABASE_RESULT: PASS"
+echo "REAL_DIALUP_WORKERS: 0"
+echo "AMI_ORIGINATE: NOT EXECUTED"
+echo "PRODUCTION_DATABASE: NOT USED"
+
+SANDBOX
+
+echo
+echo "=== HOST POSTCHECK ==="
+
+systemctl is-active --quiet dialup-scheduler.service
+
+if [ -e /opt/dialup/priority_cycle_v23_state_staged.json ] ||
+   [ -L /opt/dialup/priority_cycle_v23_state_staged.json ]; then
+    echo "FAIL: PRODUCTION JOURNAL APPEARED"
+    exit 6
+fi
+
+echo "PASS: PRODUCTION SCHEDULER ACTIVE"
+echo "PASS: PRODUCTION JOURNAL ABSENT"
+echo "=== PRIVATE HARNESS V01 COMPLETE ==="

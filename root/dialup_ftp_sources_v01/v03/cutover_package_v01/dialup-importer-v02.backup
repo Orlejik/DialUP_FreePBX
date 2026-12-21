@@ -1,0 +1,3 @@
+SHELL=/bin/sh
+PATH=/usr/bin:/bin
+* * * * * asterisk /usr/bin/test -f /etc/dialup/enable-importer-v02 && /usr/bin/php /opt/dialup/importer_v02.php --import >> /var/log/dialup/importer-v02.log 2>&1

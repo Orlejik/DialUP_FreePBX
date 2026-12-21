@@ -1,0 +1,512 @@
+<?php
+
+// Dial Up Scheduler v0.2 - READ ONLY
+// PHP 7.4 compatible. No Originate. No DB writes.
+
+if (PHP_SAPI !== 'cli') {
+    exit(1);
+}
+
+$dryRun = count($argv) === 2 && $argv[1] === '--dry-run';
+$executeOne = count($argv) === 2 && $argv[1] === '--execute-one';
+$cleanupWrapup = count($argv) === 2 && $argv[1] === '--cleanup-wrapup';
+
+$executeLive = count($argv) === 5 &&
+    $argv[4] === '--execute';
+
+$liveTest = (count($argv) === 4 || $executeLive) &&
+    $argv[1] === '--live-test' &&
+    preg_match('/^--job-id=([1-9][0-9]*)$/D', $argv[2], $jobMatch) &&
+    preg_match('/^--phone=([0-9]{5,20})$/D', $argv[3], $phoneMatch);
+
+if (!$dryRun && !$executeOne && !$liveTest && !$cleanupWrapup) {
+    fwrite(
+        STDERR,
+        "Usage: php engine_v03.php --dry-run\n" .
+        "   or: php engine_v03.php --live-test --job-id=ID --phone=NUMBER\n"
+    );
+    exit(1);
+}
+
+// Never originate unless the Multi-Queue Listener is healthy.
+if ($executeOne) {
+    require_once '/opt/dialup/listener_heartbeat_v01.php';
+
+    if (!dialupIsListenerReady()) {
+        fwrite(
+            STDERR,
+            "EXECUTE-ONE BLOCKED: Multi-Queue Listener not ready\n"
+        );
+        exit(1);
+    }
+}
+
+$testJobId = $liveTest ? (int)$jobMatch[1] : null;
+$testPhone = $liveTest ? $phoneMatch[1] : null;
+
+require_once '/etc/freepbx.conf';
+require_once '/opt/dialup/ami_client.php';
+require_once '/opt/dialup/reservation.php';
+require_once '/opt/dialup/call_lifecycle.php';
+require_once '/opt/dialup/live_test.php';
+
+$db = new PDO(
+    'mysql:host=localhost;dbname=asterisk;charset=utf8mb4',
+    $amp_conf['AMPDBUSER'],
+    $amp_conf['AMPDBPASS'],
+    [
+        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC
+    ]
+);
+
+if ($cleanupWrapup) {
+    $db->exec("SET SESSION innodb_lock_wait_timeout = 3");
+    $released = dialupReleaseExpiredWrapup($db);
+    echo "Expired wrapup reservations released: {$released}\n";
+    exit(0);
+}
+// Validate the explicitly selected live-test job.
+// This block does not reserve the job or initiate calls.
+if ($liveTest) {
+    $stmt = $db->prepare("
+        SELECT id, group_id, event_id, phone, list_date, status
+        FROM dialup_jobs
+        WHERE id = ?
+    ");
+    $stmt->execute([$testJobId]);
+    $testJob = $stmt->fetch(PDO::FETCH_ASSOC);
+
+    if (!$testJob) {
+        fwrite(STDERR, "LIVE TEST BLOCKED: job not found\n");
+        exit(1);
+    }
+
+    if ((string)$testJob['phone'] !== (string)$testPhone) {
+        fwrite(STDERR, "LIVE TEST BLOCKED: phone mismatch\n");
+        exit(1);
+    }
+
+    if ($testJob['status'] !== 'pending') {
+        fwrite(STDERR, "LIVE TEST BLOCKED: job is not pending\n");
+        exit(1);
+    }
+
+    echo "LIVE TEST JOB VALIDATED: #{$testJob['id']}\n";
+    echo "Queue: {$testJob['group_id']}\n";
+    echo "Phone: {$testJob['phone']}\n";
+    // Validate queue eligibility before AMI operator selection.
+    $stmt = $db->prepare("
+        SELECT
+            gs.enabled,
+            gs.start_day,
+            gs.end_day,
+            gs.start_time,
+            gs.end_time,
+            mq.is_managed,
+            CURDATE() AS today,
+            WEEKDAY(NOW()) + 1 AS weekday,
+            CURTIME() AS db_time
+        FROM dialup_group_settings gs
+        LEFT JOIN dialup_managed_queues mq
+            ON mq.queue_id = gs.group_id
+        WHERE gs.group_id = ?
+    ");
+    $stmt->execute([(int)$testJob['group_id']]);
+    $settings = $stmt->fetch(PDO::FETCH_ASSOC);
+
+    if (!$settings ||
+        (int)$settings['enabled'] !== 1 ||
+        (int)$settings['is_managed'] !== 1) {
+        fwrite(STDERR, "LIVE TEST BLOCKED: queue disabled or unmanaged\n");
+        exit(1);
+    }
+
+    if ($testJob['list_date'] !== $settings['today']) {
+        fwrite(STDERR, "LIVE TEST BLOCKED: job date mismatch\n");
+        exit(1);
+    }
+
+    if (
+        $settings['start_day'] === null ||
+        $settings['end_day'] === null ||
+        $settings['start_time'] === null ||
+        $settings['end_time'] === null ||
+        (int)$settings['weekday'] < (int)$settings['start_day'] ||
+        (int)$settings['weekday'] > (int)$settings['end_day'] ||
+        $settings['db_time'] < $settings['start_time'] ||
+        $settings['db_time'] >= $settings['end_time']
+    ) {
+        fwrite(STDERR, "LIVE TEST BLOCKED: outside calling schedule\n");
+        exit(1);
+    }
+    // Find an enabled and available operator for this queue.
+    $queue = (string)$testJob['group_id'];
+
+    $stmt = $db->prepare("
+        SELECT extension
+        FROM dialup_operator_settings
+        WHERE queue_id = ?
+          AND enabled = 1
+    ");
+    $stmt->execute([$queue]);
+
+    $enabledOperators = [];
+    foreach ($stmt->fetchAll() as $row) {
+        $enabledOperators[(string)$row['extension']] = true;
+    }
+
+    if (!$enabledOperators) {
+        fwrite(STDERR, "LIVE TEST BLOCKED: no enabled operators\n");
+        exit(1);
+    }
+
+    $ami = new DialupAmiClient();
+    $selectedOperator = null;
+
+    foreach ($ami->queueStatus($queue) as $member) {
+        $location = (string)($member['Location'] ?? '');
+
+        if (!preg_match(
+            '~^Local/([0-9]+)@from-queue/n$~D',
+            $location,
+            $matches
+        )) {
+            continue;
+        }
+
+        $extension = $matches[1];
+
+        if (!isset($enabledOperators[$extension])) {
+            continue;
+        }
+
+        if (
+            (int)($member['Status'] ?? -1) !== 1 ||
+            (int)($member['InCall'] ?? 1) !== 0 ||
+            (int)($member['Paused'] ?? 1) !== 0
+        ) {
+            continue;
+        }
+
+        $state = $ami->extensionState($extension);
+
+        if ((string)($state['Status'] ?? '') !== '0') {
+            continue;
+        }
+
+        $selectedOperator = $extension;
+        break;
+    }
+
+    $ami->close();
+
+    if ($selectedOperator === null) {
+        fwrite(STDERR, "LIVE TEST BLOCKED: no available operator\n");
+        exit(1);
+    }
+
+    echo "AVAILABLE OPERATOR: {$selectedOperator}\n";
+
+    if (!$executeLive) {
+        echo "CALL EXECUTION STILL DISABLED\n";
+        exit(0);
+    }
+
+    // Restrict the first live execution to the designated test.
+    if (
+        (int)$testJob['id'] !== 1000001258 ||
+        (int)$testJob['group_id'] !== 115 ||
+        $selectedOperator !== '450'
+    ) {
+        fwrite(STDERR, "LIVE EXECUTION BLOCKED: test scope mismatch\n");
+        exit(1);
+    }
+
+    $db->exec("SET SESSION innodb_lock_wait_timeout = 3");
+
+    $callAmi = new DialupAmiClient();
+
+    try {
+        $result = dialupLiveTest(
+            $db,
+            $callAmi,
+            $testJob,
+            $selectedOperator
+        );
+
+        echo json_encode(
+            $result,
+            JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES
+        ) . PHP_EOL;
+
+        exit(!empty($result['success']) ? 0 : 1);
+    } finally {
+        $callAmi->close();
+    }
+}
+// Limit InnoDB lock waiting to 3 seconds for this connection only.
+$db->exec("SET SESSION innodb_lock_wait_timeout = 3");
+
+$now = new DateTimeImmutable();
+$today = $now->format('Y-m-d');
+$day = (int)$now->format('N');
+$time = $now->format('H:i:s');
+
+echo "DIAL UP SCHEDULER v0.2 - DRY RUN\n";
+echo "Server time: " . $now->format('Y-m-d H:i:s P') . "\n\n";
+
+$sql = "
+    SELECT
+        j.id,
+        j.group_id,
+        j.event_id,
+        j.phone,
+        j.list_date,
+        j.status,
+        j.attempts_today,
+        j.next_attempt_at,
+        mq.is_managed,
+        gs.enabled AS queue_enabled,
+        gs.max_attempts_per_day,
+        gs.retry_at_end,
+        gs.start_time,
+        gs.end_time,
+        gs.start_day,
+        gs.end_day,
+        (
+            SELECT COUNT(*)
+            FROM dialup_operator_settings os
+            WHERE os.queue_id = CAST(j.group_id AS CHAR)
+              AND os.enabled = 1
+        ) AS enabled_operators
+    FROM dialup_jobs j
+    LEFT JOIN dialup_managed_queues mq
+        ON mq.queue_id = j.group_id
+    LEFT JOIN dialup_group_settings gs
+        ON gs.group_id = j.group_id
+    -- DIALUP_QUEUE_PRIORITY_V01
+    LEFT JOIN dialup_queue_dispatch_settings qds
+        ON qds.queue_id = j.group_id
+    WHERE j.status = 'pending'
+      AND j.list_date = CURDATE()
+      AND (
+          gs.max_attempts_per_day IS NULL
+          OR j.attempts_today < gs.max_attempts_per_day
+      )
+      AND (
+          j.next_attempt_at IS NULL
+          OR j.next_attempt_at <= NOW()
+      )
+    ORDER BY
+        COALESCE(qds.priority, 50) DESC,
+        j.group_id,
+        CASE
+            WHEN gs.retry_at_end = 1
+                 AND j.attempts_today > 0
+            THEN 1
+            ELSE 0
+        END,
+        j.id
+    LIMIT 100
+";
+
+$jobs = $db->query($sql)->fetchAll();
+
+$operatorStmt = $db->prepare("
+    SELECT extension
+    FROM dialup_operator_settings
+    WHERE queue_id = ?
+      AND enabled = 1
+");
+
+$ami = null;
+$queueCache = [];
+
+foreach ($jobs as $job) {
+    $reasons = [];
+    $queue = (string)$job['group_id'];
+
+    if ((int)$job['is_managed'] !== 1) {
+        $reasons[] = 'queue not managed';
+    }
+
+    if ((int)$job['queue_enabled'] !== 1) {
+        $reasons[] = 'queue disabled';
+    }
+
+    if ($job['list_date'] !== $today) {
+        $reasons[] = 'job date differs from today';
+    }
+
+    if (
+        $job['start_day'] === null ||
+        $job['end_day'] === null ||
+        $day < (int)$job['start_day'] ||
+        $day > (int)$job['end_day']
+    ) {
+        $reasons[] = 'outside allowed weekdays';
+    }
+
+    if (
+        $job['start_time'] === null ||
+        $job['end_time'] === null ||
+        $time < $job['start_time'] ||
+        $time >= $job['end_time']
+    ) {
+        $reasons[] = 'outside calling hours';
+    }
+
+    if (
+        $job['max_attempts_per_day'] === null ||
+        (int)$job['attempts_today'] >= (int)$job['max_attempts_per_day']
+    ) {
+        $reasons[] = 'daily attempts limit reached';
+    }
+
+    if (
+        $job['next_attempt_at'] !== null &&
+        $job['next_attempt_at'] > $now->format('Y-m-d H:i:s')
+    ) {
+        $reasons[] = 'retry time not reached';
+    }
+
+    if ((int)$job['enabled_operators'] === 0) {
+        $reasons[] = 'no enabled operators';
+    }
+
+    echo "Job #{$job['id']} | Queue {$queue} | Event {$job['event_id']}\n";
+
+    if ($reasons) {
+        echo "  BLOCKED: " . implode('; ', $reasons) . "\n";
+        continue;
+    }
+
+    if (!array_key_exists($queue, $queueCache)) {
+        try {
+            $operatorStmt->execute([$queue]);
+            $enabled = [];
+
+            foreach ($operatorStmt->fetchAll() as $row) {
+                $enabled[(string)$row['extension']] = true;
+            }
+
+            if (!$enabled) {
+                throw new RuntimeException('No enabled operators');
+            }
+
+            if ($ami === null) {
+                $ami = new DialupAmiClient();
+            }
+
+            $members = $ami->queueStatus($queue);
+            $available = [];
+
+            foreach ($members as $member) {
+                $location = (string)($member['Location'] ?? '');
+
+                if (!preg_match(
+                    '~^Local/([0-9]+)@from-queue/n$~D',
+                    $location,
+                    $matches
+                )) {
+                    continue;
+                }
+
+                $extension = $matches[1];
+
+                if (!isset($enabled[$extension])) {
+                    continue;
+                }
+
+                if (
+                    !isset(
+                        $member['Status'],
+                        $member['InCall'],
+                        $member['Paused']
+                    ) ||
+                    (int)$member['Status'] !== 1 ||
+                    (int)$member['InCall'] !== 0 ||
+                    (int)$member['Paused'] !== 0
+                ) {
+                    continue;
+                }
+
+                $state = $ami->extensionState($extension);
+
+                if (
+                    isset($state['Status']) &&
+                    (string)$state['Status'] === '0'
+                ) {
+                    $available[] = $extension;
+                }
+            }
+
+            $queueCache[$queue] = [
+                'available' => array_values(array_unique($available)),
+                'error' => null
+            ];
+
+        } catch (Throwable $e) {
+            error_log(
+                'Dial Up Scheduler AMI error, queue ' .
+                $queue . ': ' . $e->getMessage()
+            );
+
+            $queueCache[$queue] = [
+                'available' => [],
+                'error' => 'AMI availability check failed'
+            ];
+
+            if ($ami !== null) {
+                $ami->close();
+                $ami = null;
+            }
+        }
+    }
+
+    $result = $queueCache[$queue];
+
+    if ($result['error'] !== null) {
+        echo "  BLOCKED: {$result['error']}\n";
+    } elseif (!$result['available']) {
+        echo "  BLOCKED: no available Dial Up operators\n";
+    } else {
+        echo "  AMI ELIGIBLE: " .
+            implode(', ', $result['available']) . "\n";
+
+        if ($executeOne) {
+            $extension = (string)$result['available'][0];
+
+            echo "  EXECUTE ONE: Job {$job['id']}, " .
+                "Queue {$queue}, Operator {$extension}\n";
+
+            $callResult = dialupLiveTest(
+                $db,
+                $ami,
+                $job,
+                $extension
+            );
+
+            echo json_encode(
+                $callResult,
+                JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES
+            ) . PHP_EOL;
+
+            if ($ami !== null) {
+                $ami->close();
+            }
+
+            exit(!empty($callResult['success']) ? 0 : 1);
+        }
+
+        echo "  DRY RUN: no call initiated\n";
+    }
+}
+
+if ($ami !== null) {
+    $ami->close();
+}
+
+echo "\nJobs checked: " . count($jobs) . "\n";
+echo "DRY RUN COMPLETE - NO CHANGES MADE\n";

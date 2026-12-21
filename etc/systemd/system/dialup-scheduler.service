@@ -1,0 +1,19 @@
+[Unit]
+Description=Dial Up Automatic Scheduler
+After=network.target mariadb.service freepbx.service dialup-listener.service
+Wants=mariadb.service freepbx.service
+Requires=dialup-listener.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/dialup
+ExecStart=/opt/dialup/scheduler_v01.sh
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,197 @@
+<?php
+
+// Dial Up AMI Client v0.1
+// PHP 7.4 compatible. Read-only AMI actions.
+
+class DialupAmiClient
+{
+    private $socket;
+    private $sequence = 0;
+
+    public function __construct($configPath = '/etc/dialup/ami.ini')
+    {
+        $config = parse_ini_file($configPath);
+
+        if ($config === false) {
+            throw new RuntimeException('Cannot read AMI configuration');
+        }
+
+        foreach (['host', 'port', 'username', 'secret'] as $key) {
+            if (!isset($config[$key]) || trim((string)$config[$key]) === '') {
+                throw new RuntimeException('Missing AMI setting: ' . $key);
+            }
+        }
+
+        $errno = 0;
+        $errstr = '';
+
+        $this->socket = @fsockopen(
+            $config['host'],
+            (int)$config['port'],
+            $errno,
+            $errstr,
+            5
+        );
+
+        if (!$this->socket) {
+            throw new RuntimeException('AMI connection failed: ' . $errstr);
+        }
+
+        stream_set_timeout($this->socket, 5);
+
+        $banner = fgets($this->socket);
+
+        if ($banner === false || strpos($banner, 'Asterisk Call Manager/') !== 0) {
+            throw new RuntimeException('Invalid AMI banner');
+        }
+
+        $result = $this->action('Login', [
+            'Username' => $config['username'],
+            'Secret' => $config['secret'],
+            'Events' => 'off'
+        ]);
+
+        if (($result['response']['Response'] ?? '') !== 'Success') {
+            throw new RuntimeException('AMI authentication failed');
+        }
+    }
+
+    private function readPacket()
+    {
+        $packet = [];
+
+        while (true) {
+            $line = fgets($this->socket);
+
+            if ($line === false) {
+                throw new RuntimeException('AMI connection closed or timed out');
+            }
+
+            $line = rtrim($line, "\r\n");
+
+            if ($line === '') {
+                if ($packet) {
+                    return $packet;
+                }
+                continue;
+            }
+
+            $pos = strpos($line, ':');
+
+            if ($pos !== false) {
+                $key = substr($line, 0, $pos);
+                $value = ltrim(substr($line, $pos + 1));
+                $packet[$key] = $value;
+            }
+        }
+    }
+
+    private function action($name, array $parameters = [])
+    {
+        $allowed = ['Login', 'QueueStatus', 'ExtensionState'];
+
+        if (!in_array($name, $allowed, true)) {
+            throw new RuntimeException('AMI action not allowed');
+        }
+
+        $actionId = 'dialup-' . (++$this->sequence);
+        $request = "Action: {$name}\r\nActionID: {$actionId}\r\n";
+
+        foreach ($parameters as $key => $value) {
+            $request .= $key . ': ' . $value . "\r\n";
+        }
+
+        $request .= "\r\n";
+
+        $written = 0;
+        $length = strlen($request);
+
+        while ($written < $length) {
+            $n = fwrite($this->socket, substr($request, $written));
+
+            if ($n === false || $n === 0) {
+                throw new RuntimeException('AMI write failed');
+            }
+
+            $written += $n;
+        }
+
+        $response = null;
+        $events = [];
+
+        while (true) {
+            $packet = $this->readPacket();
+
+            if (($packet['ActionID'] ?? '') !== $actionId) {
+                continue;
+            }
+
+            if (isset($packet['Response'])) {
+                $response = $packet;
+
+                if ($packet['Response'] !== 'Success') {
+                    return ['response' => $response, 'events' => []];
+                }
+
+                if ($name !== 'QueueStatus') {
+                    return ['response' => $response, 'events' => []];
+                }
+            }
+
+            if (isset($packet['Event'])) {
+                $events[] = $packet;
+
+                if ($packet['Event'] === 'QueueStatusComplete') {
+                    return ['response' => $response, 'events' => $events];
+                }
+            }
+        }
+    }
+
+    public function queueStatus($queue)
+    {
+        $result = $this->action('QueueStatus', [
+            'Queue' => (string)$queue
+        ]);
+
+        if (($result['response']['Response'] ?? '') !== 'Success') {
+            throw new RuntimeException('QueueStatus failed');
+        }
+
+        $members = [];
+
+        foreach ($result['events'] as $event) {
+            if (($event['Event'] ?? '') === 'QueueMember') {
+                $members[] = $event;
+            }
+        }
+
+        return $members;
+    }
+
+    public function extensionState($extension)
+    {
+        $result = $this->action('ExtensionState', [
+            'Exten' => (string)$extension,
+            'Context' => 'ext-local'
+        ]);
+
+        if (($result['response']['Response'] ?? '') !== 'Success') {
+            throw new RuntimeException('ExtensionState failed');
+        }
+
+        return $result['response'];
+    }
+
+    public function close()
+    {
+        if (is_resource($this->socket)) {
+            fclose($this->socket);
+        }
+    }
+
+    public function __destruct()
+    {
+        $this->close();
+    }
+}

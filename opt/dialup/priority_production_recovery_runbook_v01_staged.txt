@@ -1,0 +1,158 @@
+MICROINVEST - FREEPBX DIAL UP
+PRODUCTION SAFETY & RECOVERY
+OPERATIONAL RUNBOOK V01
+Date: 2026-12-08
+
+1. VERIFIED ENGINEERING BASELINE
+
+Recovery Gate V05:
+  priority_production_manual_recovery_gate_v05_staged.sh
+
+Manual Review V02:
+  priority_production_manual_recovery_review_v02_staged.sh
+
+Signed Archive V03:
+  priority_production_manual_archive_v03_staged.sh
+
+Isolated Integration Harness V17:
+  dialup_isolated_db_harness_v17_staged.sh
+
+The full V17 sandbox suite passed on 2026-12-08.
+
+Verified scenarios:
+- Invalid or busy scheduler lock rejected
+- Unresolved cycle rejected
+- New post-baseline reservation rejected
+- Active Asterisk channels rejected
+- Three recovery locks held
+- Final reservation and journal checks
+- RSA signed approval accepted
+- Missing reviewer key rejected
+- Altered approval payload rejected
+- Altered signature byte rejected
+- Extra signature byte rejected
+- Archive hash and audit receipt verified
+- Private safe restart V26 passed
+
+2. PRODUCTION ARCHIVING STATUS
+
+The signed Archive V03 is STAGED.
+
+It is not approved for operational execution until
+the independent reviewer governance, trust-store
+provisioning and incident authorization are completed.
+
+Do not use Archive V01 or V02 for Production recovery.
+
+Never archive a cycle journal solely because no
+tagged Asterisk channels are visible.
+
+Historical untagged call absence remains NOT PROVEN
+by the current automatic evidence collectors.
+
+3. INDEPENDENT APPROVAL REQUIREMENTS
+
+A separate authorized reviewer must examine:
+- Incident and exact affected cycle
+- Journal SHA-256 and current journal phase
+- Database reservation evidence
+- CDR/CEL evidence and coverage limitations
+- Asterisk channels and operational call state
+- Scheduler isolation and lock ownership
+- Effects of removing the journal
+- Rollback and emergency escalation plan
+
+The reviewer must authorize the specific incident.
+Operator and reviewer must be different individuals.
+
+Two typed identity strings are not independent
+authentication.
+
+4. CRYPTOGRAPHIC TRUST
+
+Reviewer private keys must remain OFF FreePBX.
+
+Trusted public keys:
+  /etc/dialup/manual-archive-reviewers/
+
+Signed approvals:
+  /var/lib/dialup/manual-archive-approvals/
+
+Both directories require controlled provisioning.
+
+The reviewer public key must be independently
+associated with the authorized employee identity.
+
+The signature covers the exact approval payload:
+  MICROINVEST_DIALUP_MANUAL_ARCHIVE_V1
+  cycle_id=<cycle>
+  journal_sha256=<sha256>
+  ticket=<incident>
+  operator=<operator>
+  reviewer=<reviewer>
+
+Each field is followed by a newline.
+
+Use an approved external signing workstation.
+Transfer only the signed approval and public key
+through the organization's approved process.
+
+Root ownership and file permissions alone do not
+prove independence of the reviewer from the operator.
+
+5. INCIDENT RUNBOOK - NO AUTOMATIC EXECUTION
+
+Before considering archive:
+- Obtain incident/change approval
+- Confirm backup and recovery path
+- Confirm no calls or work may be stranded
+- Independently verify telephony evidence
+- Coordinate controlled Scheduler isolation
+- Confirm all three exclusive recovery locks
+- Run read-only Recovery Gate and Review
+- Check the exact journal hash
+- Verify the reviewer's digital signature
+- Recheck reservations and global channels
+- Record operator and reviewer attestations
+
+Only the approved V03 workflow may be considered,
+and only for a verified incident.
+
+No automatic deletion of the journal is allowed.
+
+6. AFTER AN APPROVED RECOVERY
+
+- Verify archived journal SHA-256
+- Preserve signed approval and audit receipt
+- Review service state before any restart
+- Independently validate call and job consistency
+- Verify scheduler behavior after approved restart
+- Record the incident result and evidence
+
+Never run a dispatch merely because the archive
+operation completed.
+
+7. ROLLBACK / ESCALATION
+
+On any failed evidence or verification:
+- Stop the recovery workflow
+- Preserve the existing journal and logs
+- Do not clear reservations or ma
+- Do not bypass three-lock checks
+- Escalate to the authorized incident owner
+
+Any production restoration must be separately
+approved and validated against the incident state.
+
+8. ROADMAP HANDOVER
+
+Production Safety & Recovery engineering tests:
+  PASSED IN ISOLATED SANDBOX
+
+Production manual archive operational activation:
+  PENDING TRUST AND INDEPENDENT APPROVAL
+
+Next development work:
+  LIVE CALL MONITORING
+
+No production cutover is authorized by this document.

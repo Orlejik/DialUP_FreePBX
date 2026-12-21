@@ -1,0 +1,7 @@
+# Dial Up Recovery Monitoring V01
+# READ ONLY - every 5 minutes
+SHELL=/bin/bash
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=""
+
+*/5 * * * * root /opt/dialup/recovery_runner_v01.sh

@@ -1,0 +1,39 @@
+<?php
+
+// Dial Up Channel Tracker v0.1
+// Tracks active channels in memory. No database writes.
+
+class DialupChannelTracker
+{
+    private $channels = [];
+
+    public function process(array $event): array
+    {
+        $eventName = (string)($event['Event'] ?? '');
+        $uniqueId = (string)($event['Uniqueid'] ?? '');
+        $linkedId = (string)($event['Linkedid'] ?? '');
+
+        if ($uniqueId === '') {
+            return [
+                'finished' => false,
+                'active_channels' => count($this->channels)
+            ];
+        }
+
+        if ($eventName === 'Newchannel') {
+            $this->channels[$uniqueId] = [
+                'linkedid' => $linkedId,
+                'channel' => $event['Channel'] ?? ''
+            ];
+        }
+
+        if ($eventName === 'Hangup') {
+            unset($this->channels[$uniqueId]);
+        }
+
+        return [
+            'finished' => count($this->channels) === 0,
+            'active_channels' => count($this->channels)
+        ];
+    }
+}

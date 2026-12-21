@@ -1,0 +1,246 @@
+<?php
+
+if (!defined('FREEPBX_IS_AUTH')) {
+    die('No direct script access allowed');
+}
+
+$groups = [];
+$jobs = [];
+$error = null;
+
+$queueId = '115';
+$queueName = '';
+$operators = [];
+$queueError = null;
+
+try {
+    $queueDetails = FreePBX::Queues()->getQueuesDetails($queueId);
+
+    if (isset($queueDetails[$queueId])) {
+        $queueInfo = $queueDetails[$queueId];
+
+        $queueName = $queueInfo['name'] ?? '';
+        $operators = $queueInfo['members'] ?? [];
+    } else {
+        $queueError = 'Queue 115 was not found.';
+    }
+} catch (Throwable $e) {
+    error_log('Dial Up queue error: ' . $e->getMessage());
+    $queueError = 'Unable to load queue operators.';
+}
+
+try {
+    $pdo = FreePBX::Database();
+
+    $sql = "
+        SELECT
+            group_id,
+            COUNT(*) AS total,
+            SUM(status = 'pending') AS pending,
+            SUM(status = 'reserved') AS reserved,
+            SUM(status = 'calling') AS calling,
+            SUM(status = 'completed') AS completed,
+            SUM(status = 'failed') AS failed,
+            SUM(status = 'cancelled') AS cancelled
+        FROM dialup_jobs
+        GROUP BY group_id
+        ORDER BY group_id
+    ";
+
+    $groups = $pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+
+    $sql = "
+        SELECT
+            id,
+            group_id,
+            event_id,
+            phone,
+            list_date,
+            status,
+            attempts_today,
+            attempts_total
+        FROM dialup_jobs
+        ORDER BY id DESC
+        LIMIT 100
+    ";
+
+    $jobs = $pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC);
+
+} catch (Throwable $e) {
+    error_log('Dial Up monitoring error: ' . $e->getMessage());
+    $error = 'Unable to load Dial Up data. Check server logs.';
+}
+
+function dialup_escape($value) {
+    return htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
+}
+
+?>
+
+<div class="container-fluid">
+
+    <h1>Dial Up - Microinvest</h1>
+
+    <div class="alert alert-info">
+        Dial Up Monitoring - Read Only
+    </div>
+
+    <?php if ($error): ?>
+        <div class="alert alert-danger">
+            <?php echo dialup_escape($error); ?>
+        </div>
+    <?php else: ?>
+
+        <h3>Groups Overview</h3>
+
+        <div class="table-responsive">
+            <table class="table table-striped table-bordered">
+                <thead>
+                    <tr>
+                        <th>Group</th>
+                        <th>Total</th>
+                        <th>Pending</th>
+                        <th>Reserved</th>
+                        <th>Calling</th>
+                        <th>Completed</th>
+                        <th>Failed</th>
+                        <th>Cancelled</th>
+                    </tr>
+                </thead>
+
+                <tbody>
+                    <?php foreach ($groups as $group): ?>
+                        <tr>
+                            <?php foreach ([
+                                'group_id',
+                                'total',
+                                'pending',
+                                'reserved',
+                                'calling',
+                                'completed',
+                                'failed',
+                                'cancelled'
+                            ] as $field): ?>
+                                <td>
+                                    <?php echo dialup_escape($group[$field]); ?>
+                                </td>
+                            <?php endforeach; ?>
+                        </tr>
+                    <?php endforeach; ?>
+
+                    <?php if (empty($groups)): ?>
+                        <tr>
+                            <td colspan="8">No groups found.</td>
+                        </tr>
+                    <?php endif; ?>
+                </tbody>
+            </table>
+        </div>
+
+        <h3>Latest Imported Jobs</h3>
+
+        <div class="table-responsive">
+            <table class="table table-striped table-bordered">
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>Group</th>
+                        <th>Event ID</th>
+                        <th>Phone</th>
+                        <th>List Date</th>
+                        <th>Status</th>
+                        <th>Attempts Today</th>
+                        <th>Attempts Total</th>
+                    </tr>
+                </thead>
+
+                <tbody>
+                    <?php foreach ($jobs as $job): ?>
+                        <tr>
+                            <?php foreach ([
+                                'id',
+                                'group_id',
+                                'event_id',
+                                'phone',
+                                'list_date',
+                                'status',
+                                'attempts_today',
+                                'attempts_total'
+                            ] as $field): ?>
+                                <td>
+                                    <?php echo dialup_escape($job[$field]); ?>
+                                </td>
+                            <?php endforeach; ?>
+                        </tr>
+                    <?php endforeach; ?>
+
+                    <?php if (empty($jobs)): ?>
+                        <tr>
+                            <td colspan="8">No imported jobs found.</td>
+                        </tr>
+                    <?php endif; ?>
+                </tbody>
+            </table>
+        </div>
+
+    <?php endif; ?>
+
+<h3>Queue Operators</h3>
+
+<p>
+    <strong>Queue:</strong>
+    <?php echo dialup_escape($queueId); ?>
+    —
+    <?php echo dialup_escape($queueName); ?>
+</p>
+
+<?php if ($queueError): ?>
+
+    <div class="alert alert-warning">
+        <?php echo dialup_escape($queueError); ?>
+    </div>
+
+<?php else: ?>
+
+    <div class="table-responsive">
+        <table class="table table-striped table-bordered">
+            <thead>
+                <tr>
+                    <th>Extension</th>
+                    <th>Operator</th>
+                    <th>In Call</th>
+                    <th>Paused</th>
+                    <th>Dial Up</th>
+                </tr>
+            </thead>
+            <tbody>
+                <?php foreach ($operators as $extension => $operator): ?>
+                    <tr>
+                        <td><?php echo dialup_escape($extension); ?></td>
+                        <td><?php echo dialup_escape($operator['user'] ?? ''); ?></td>
+                        <td>
+                            <?php echo !empty($operator['incall']) ? 'Yes' : 'No'; ?>
+                        </td>
+                        <td>
+                            <?php echo !empty($operator['ispaused']) ? 'Yes' : 'No'; ?>
+                        </td>
+                        <td>
+                            <span class="label label-default">
+                                Not configured
+                            </span>
+                        </td>
+                    </tr>
+                <?php endforeach; ?>
+
+                <?php if (empty($operators)): ?>
+                    <tr>
+                        <td colspan="5">No operators found.</td>
+                    </tr>
+                <?php endif; ?>
+            </tbody>
+        </table>
+    </div>
+
+<?php endif; ?>
+
+</div>

@@ -1,0 +1,24 @@
+DIAL UP V03 - ROLLBACK REFERENCE
+=================================
+
+This document is NOT an executable rollback script.
+
+Before rollback:
+- Stop new V03 executions by removing the V03 activation gate.
+- Verify no V03 importer or FTP recovery process is still running.
+- Wait for the shared importer lock to be free.
+- Do not terminate a process during its database transaction.
+- Do not enable V02 until V03 has stopped.
+
+Restore:
+- Restore the saved V02 cron if its contents changed.
+- Ensure V03 importer and FTP recovery cron files are disabled.
+- Restore the V02 activation gate.
+- Verify V02 cron execution and importer logs.
+- Verify the existing stale-call recovery monitor is unchanged.
+
+Important:
+- Database transactions already committed by V03 remain committed.
+- FTP files already deleted by V03 cannot be restored by changing cron.
+- A rollback does not reverse previously imported jobs.
+- Keep the original production importer and backups intact.

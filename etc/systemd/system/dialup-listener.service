@@ -1,0 +1,18 @@
+[Unit]
+Description=Dial Up AMI Listener V06
+After=network.target mariadb.service freepbx.service
+Wants=mariadb.service freepbx.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/dialup
+ExecStart=/usr/bin/php /opt/dialup/ami_listener_v06_work.php --managed-queues
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

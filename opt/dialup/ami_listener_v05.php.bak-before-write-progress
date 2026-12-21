@@ -1,0 +1,298 @@
+<?php
+
+require_once '/opt/dialup/channel_tracker_v04.php';
+require_once '/opt/dialup/progress_handler.php';
+require_once '/opt/dialup/completion_handler.php';
+// Dial Up AMI Event Listener v0.1
+// Read-only diagnostic mode. No DB writes, no Originate.
+
+if (PHP_SAPI !== 'cli' || $argc !== 2 ||
+    !in_array($argv[1], ['--observe', '--test-reconnect'], true)) {
+    fwrite(STDERR, "Usage: php ami_listener.php --observe\n");
+    exit(1);
+}
+
+$lockFile = '/var/run/dialup-ami-listener.lock';
+$lockHandle = fopen($lockFile, 'c');
+
+if ($lockHandle === false ||
+    !flock($lockHandle, LOCK_EX | LOCK_NB)) {
+    fwrite(STDERR, "Another Dial Up Listener is already running.\n");
+    exit(1);
+}
+
+echo "Dial Up Listener process lock acquired.\n";
+$config = parse_ini_file('/etc/dialup/ami.ini');
+
+if (!$config || !isset(
+    $config['host'],
+    $config['port'],
+    $config['username'],
+    $config['secret']
+)) {
+    throw new RuntimeException('Invalid AMI configuration');
+}
+
+$testReconnect = $argv[1] === '--test-reconnect';
+$connectionNumber = 0;
+
+while (true) {
+    try {
+
+$socket = @fsockopen(
+    $config['host'],
+    (int)$config['port'],
+    $errno,
+    $errstr,
+    5
+);
+
+if (!$socket) {
+    throw new RuntimeException("AMI connection failed: $errstr");
+}
+
+stream_set_timeout($socket, 1);
+
+$banner = fgets($socket);
+
+if ($banner === false ||
+    strpos($banner, 'Asterisk Call Manager/') !== 0) {
+    fclose($socket);
+    throw new RuntimeException('Invalid AMI banner');
+}
+
+$request =
+    "Action: Login\r\n" .
+    "ActionID: dialup-listener-login\r\n" .
+    "Username: {$config['username']}\r\n" .
+    "Secret: {$config['secret']}\r\n" .
+    "Events: call\r\n\r\n";
+
+fwrite($socket, $request);
+
+$tracker = new DialupChannelTrackerV04();
+// Continuous observation; reconnect logic will be added separately.
+$packet = [];
+$authenticated = false;
+$lastPing = time();
+$pendingPing = null;
+$pingSentAt = null;
+
+echo "Dial Up AMI listener v0.5: continuous observation\n";
+
+while (!feof($socket)) {
+    if ($authenticated) {
+        if ($pendingPing !== null &&
+            time() - $pingSentAt >= 10) {
+            echo "AMI Ping timeout. Reconnecting...\n";
+            break;
+        }
+
+        if ($pendingPing === null &&
+            time() - $lastPing >= 30) {
+            $pendingPing = 'dialup-ping-' . time();
+            $pingSentAt = time();
+            $request = "Action: Ping\r\n" .
+                "ActionID: {$pendingPing}\r\n\r\n";
+
+            if (@fwrite($socket, $request) === false) {
+                echo "AMI Ping send failed.\n";
+                break;
+            }
+
+            $lastPing = time();
+        }
+    }
+    $line = fgets($socket);
+
+    if ($line === false) {
+        $meta = stream_get_meta_data($socket);
+
+        if (feof($socket) || empty($meta['timed_out'])) {
+            echo "AMI connection lost. Reconnecting...\n";
+            break;
+        }
+
+        continue;
+    }
+
+    $line = rtrim($line, "\r\n");
+
+    if ($line !== '') {
+        $pos = strpos($line, ':');
+
+        if ($pos !== false) {
+            $packet[substr($line, 0, $pos)] =
+                ltrim(substr($line, $pos + 1));
+        }
+
+        continue;
+    }
+
+    if (!$packet) {
+        continue;
+    }
+
+if ($pendingPing !== null &&
+    ($packet['ActionID'] ?? '') === $pendingPing) {
+    if (($packet['Response'] ?? '') === 'Success' &&
+        ($packet['Ping'] ?? '') === 'Pong') {
+        echo "AMI Pong received: {$pendingPing}\n";
+
+            if ($testReconnect && $connectionNumber === 2) {
+                echo "RECONNECT TEST PASSED\n";
+                fclose($socket);
+                exit(0);
+            }
+        $pendingPing = null;
+        $pingSentAt = null;
+    } else {
+        echo "AMI Ping failed. Reconnecting...\n";
+        break;
+    }
+}
+if (($packet['ActionID'] ?? '') === 'dialup-listener-login') {
+        if (($packet['Response'] ?? '') !== 'Success') {
+            fclose($socket);
+            throw new RuntimeException('AMI listener authentication failed');
+        }
+
+        $authenticated = true;
+        $connectionNumber++;
+        echo "AMI authentication successful\n";
+
+        if ($testReconnect && $connectionNumber === 1) {
+            echo "TEST: Closing own AMI connection...\n";
+            break;
+        }
+
+        if ($testReconnect && $connectionNumber === 2) {
+            $lastPing = time() - 30;
+        }
+    }
+
+    if ($authenticated && isset($packet['Event'])) {
+        $event = $packet['Event'];
+
+        $tracking = $tracker->process($packet);
+        if (!empty($tracking['client_answered_now'])) {
+            $decision = dialupHandleProgress(
+                FreePBX::Database(),
+                (int)$tracking['call_id'],
+                'client_answered',
+                false
+            );
+
+            echo "CALL " . $tracking['call_id'] .
+                ": CLIENT ANSWER CHECK " .
+                json_encode($decision) . PHP_EOL;
+        }
+
+        if (!empty($tracking['agent_connected_now'])) {
+            $decision = dialupHandleProgress(
+                FreePBX::Database(),
+                (int)$tracking['call_id'],
+                'agent_connected',
+                false
+            );
+
+            echo "CALL " . $tracking['call_id'] .
+                ": AGENT CONNECT CHECK " .
+                json_encode($decision) . PHP_EOL;
+        }
+
+        if (!empty($tracking['completion_confirmed'])) {
+            $decision = dialupHandleCompletion(
+                FreePBX::Database(),
+                (int)$tracking['call_id'],
+                (string)$tracking['result'],
+                false
+            );
+
+            echo "CALL " . $tracking['call_id'] .
+                ": COMPLETION CHECK " .
+                json_encode($decision, JSON_UNESCAPED_SLASHES) .
+                PHP_EOL;
+        }
+
+        if (!empty($tracking['matched'])) {
+            echo "TRACKER: call_id=" . $tracking['call_id'] .
+                " event=" . $tracking['event'] .
+                " active_channels=" . $tracking['active_channels'] .
+                "\n";
+        }
+
+        $uniqueId = (string)($packet['Uniqueid'] ?? '');
+        $linkedId = (string)($packet['Linkedid'] ?? '');
+        $actionId = (string)($packet['ActionID'] ?? '');
+
+        // Track channels associated with Dial Up calls.
+        // This is diagnostic state held only in listener memory.
+        if (!isset($dialupChannelIds)) {
+            $dialupChannelIds = [];
+        }
+
+        $destUniqueId = (string)($packet['DestUniqueid'] ?? '');
+
+        $isDialup =
+            preg_match('/^dialup-[0-9]+-[ab]$/D', $uniqueId) === 1 ||
+            preg_match('/^dialup-[0-9]+-[ab]$/D', $linkedId) === 1 ||
+            preg_match('/^dialup-call-[0-9]+$/D', $actionId) === 1 ||
+            isset($dialupChannelIds[$uniqueId]) ||
+            isset($dialupChannelIds[$linkedId]) ||
+            isset($dialupChannelIds[$destUniqueId]);
+
+        if ($isDialup) {
+            foreach ([$uniqueId, $linkedId, $destUniqueId] as $id) {
+                if ($id !== '') {
+                    $dialupChannelIds[$id] = true;
+                }
+            }
+        }
+
+        if ($isDialup && in_array($event, [
+            'OriginateResponse',
+            'Newchannel',
+            'DialBegin',
+            'DialEnd',
+            'Newstate',
+            'BridgeEnter',
+            'BridgeLeave',
+            'Hangup'
+        ], true)) {
+            echo json_encode([
+                'event' => $event,
+                'channel' => $packet['Channel'] ?? null,
+                'uniqueid' => $packet['Uniqueid'] ?? null,
+                'linkedid' => $packet['Linkedid'] ?? null,
+                'action_id' => $packet['ActionID'] ?? null,
+                'dialstatus' => $packet['DialStatus'] ?? null,
+                'channel_state' => $packet['ChannelStateDesc'] ?? null,
+                'dest_channel' => $packet['DestChannel'] ?? null,
+                'dest_uniqueid' => $packet['DestUniqueid'] ?? null,
+                'bridge_uniqueid' => $packet['BridgeUniqueid'] ?? null,
+                'cause' => $packet['Cause'] ?? null,
+                'cause_text' => $packet['Cause-txt'] ?? null,
+                'response' => $packet['Response'] ?? null,
+                'reason' => $packet['Reason'] ?? null
+            ], JSON_UNESCAPED_SLASHES) . "\n";
+        }
+    }
+
+    $packet = [];
+}
+
+echo "AMI connection closed. Reconnecting in 5 seconds...\n";
+
+    } catch (Throwable $e) {
+        fwrite(STDERR, "AMI listener error: " .
+            $e->getMessage() . PHP_EOL);
+    }
+
+    if (isset($socket) && is_resource($socket)) {
+        fclose($socket);
+    }
+
+    unset($dialupChannelIds);
+    sleep(5);
+}

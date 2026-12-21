@@ -1,0 +1,4 @@
+# DIAL UP V03 - STAGED, NOT ACTIVE
+SHELL=/bin/sh
+PATH=/usr/bin:/bin
+* * * * * asterisk /usr/bin/test ! -e /etc/dialup/enable-importer-v02 && /usr/bin/php /opt/dialup/importer_v03_guarded_v07.php --import >> /var/log/dialup/importer-v03.log 2>&1

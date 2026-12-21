@@ -1,0 +1,11 @@
+[Unit]
+Description=Dial Up Live Channel Snapshot Timer
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+Unit=dialup-live-channels.service
+
+[Install]
+WantedBy=timers.target
