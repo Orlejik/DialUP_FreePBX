@@ -1030,7 +1030,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
     exit;
 }
 // DIALUP_FTP_SOURCE_HANDLER_V01
-require_once '/opt/dialup/queue_source_settings_v03.php';
+require_once '/opt/dialup/queue_source_settings_v04.php';
 
 dialupQueueSourceHandlePost(
     $admin,
@@ -1063,6 +1063,20 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
         $rawQueue = $_POST['manual_queue'] ?? null;
         $rawPhone = $_POST['manual_phone'] ?? null;
         $rawEvent = $_POST['manual_event_id'] ?? '';
+        $rawTestMode = $_POST['manual_allow_duplicate'] ?? '0';
+
+        if (!is_string($rawTestMode) ||
+            !in_array($rawTestMode, ['0', '1'], true)) {
+            throw new RuntimeException('Invalid test mode');
+        }
+
+        $allowDuplicate = $rawTestMode === '1';
+
+        if ($allowDuplicate && !$hasDialupControlAccess) {
+            throw new RuntimeException(
+                'Administrator access required for test mode'
+            );
+        }
 
         if (!is_string($rawQueue) ||
             !preg_match('/^[0-9]{2,10}$/D', $rawQueue) ||
@@ -1134,25 +1148,44 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
             );
         }
 
-        $stmt = $db->prepare(
-            'SELECT id
-             FROM dialup_jobs
-             WHERE group_id = ?
-               AND list_date = CURDATE()
-               AND phone IN (?, ?)
-             LIMIT 1'
-        );
-
-        $stmt->execute([
-            $targetQueue,
-            $phone,
-            $localPhone
-        ]);
-
-        if ($stmt->fetchColumn()) {
-            throw new RuntimeException(
-                'Phone already has a job in this queue today'
+        if ($allowDuplicate) {
+            $stmt = $db->prepare(
+                'SELECT enabled
+                 FROM dialup_group_settings
+                 WHERE group_id = ?
+                 FOR UPDATE'
             );
+
+            $stmt->execute([$targetQueue]);
+            $callsEnabled = $stmt->fetchColumn();
+
+            if ($callsEnabled === false ||
+                (int)$callsEnabled !== 0) {
+                throw new RuntimeException(
+                    'Disable queue dialing before using test mode'
+                );
+            }
+        } else {
+            $stmt = $db->prepare(
+                'SELECT id
+                 FROM dialup_jobs
+                 WHERE group_id = ?
+                   AND list_date = CURDATE()
+                   AND phone IN (?, ?)
+                 LIMIT 1'
+            );
+
+            $stmt->execute([
+                $targetQueue,
+                $phone,
+                $localPhone
+            ]);
+
+            if ($stmt->fetchColumn()) {
+                throw new RuntimeException(
+                    'Phone already has a job in this queue today'
+                );
+            }
         }
 
         $dateKey = $db->query(
@@ -1161,6 +1194,10 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
 
         $source = 'manual:' . $targetQueue .
             ':' . $dateKey . ':' . $phone;
+
+        if ($allowDuplicate) {
+            $source .= ':test:' . bin2hex(random_bytes(12));
+        }
 
         $stmt = $db->prepare(
             "INSERT INTO dialup_jobs
@@ -1192,7 +1229,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
             $newId,
             $targetQueue,
             (string)$admin->username,
-            'create',
+            $allowDuplicate ? 'create_test' : 'create',
             'none',
             'pending'
         ]);
@@ -4272,6 +4309,15 @@ $jobQueue = array_key_exists('jobs_queue', $_GET)
                        placeholder="Generated if empty">
             </label>
 
+            <?php if ($hasDialupControlAccess): ?>
+            <label style="margin-right:8px;">
+                <input type="checkbox"
+                       name="manual_allow_duplicate"
+                       value="1">
+                Allow duplicate phone (Test Mode)
+            </label>
+            <?php endif; ?>
+
             <button type="submit"
                     class="btn btn-primary btn-sm">
                 Add Job
@@ -4283,6 +4329,8 @@ $jobQueue = array_key_exists('jobs_queue', $_GET)
                 dialing may start immediately.
                 Duplicate numbers in the same queue
                 are blocked for the current day.
+                Administrators can bypass this only when
+                dialing is disabled for that queue.
             </p>
         </form>
     </details>
