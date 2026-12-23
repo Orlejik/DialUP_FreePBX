@@ -1,0 +1,22 @@
+<module>
+    <rawname>dialup</rawname>
+    <name>Dial Up</name>
+    <version>16.0.1</version>
+    <publisher>Microinvest</publisher>
+    <license>GPLv3+</license>
+    <licenselink>https://www.gnu.org/licenses/gpl-3.0.html</licenselink>
+    <category>Applications</category>
+
+    <description>
+        Microinvest Dial Up - management of outbound calling groups and operators.
+    </description>
+
+    <menuitems>
+        <dialup>Dial Up</dialup>
+        <dialup_admin hidden="true">DialUp Admin</dialup_admin>
+    </menuitems>
+
+    <supported>
+        <version>16.0</version>
+    </supported>
+</module>

@@ -96,3 +96,31 @@ Pending:
 - Confirm automated CRM card opening.
 - Confirm event timing meets operational requirements.
 - Perform release-wide regression testing.
+
+## 8. MicroSIP Caller ID (STEP 268.50.1227)
+
+The from-promo-agent dialplan now sets:
+
+    CALLERID(name)=DialUp ${PROMO_EVENT_ID}
+
+The caller number remains the client's phone number.
+
+Expected incoming call display:
+
+    DialUp DU_GR_60100000000000004955036
+    079101956
+
+The Event ID is identical to the original value
+imported from the 1C CSV file.
+
+Manual jobs display their MANUAL-* Event ID.
+
+The SIP headers X-Dialup-Event-ID and X-Dialup-Phone
+remain unchanged.
+
+The DialUpClientConnected AMI UserEvent integration
+is preserved.
+
+Production dialplan reload succeeded on 2026-12-22.
+
+Actual MicroSIP display verification is pending.

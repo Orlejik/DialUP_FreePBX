@@ -1,0 +1,18 @@
+--- /root/dialup_1c_event_backup_1219/extensions_custom.conf	2026-12-11 17:27:58.461741178 +0200
++++ /etc/asterisk/extensions_custom.conf	2026-12-22 17:31:14.732329292 +0200
+@@ -127,9 +127,13 @@
+  same => n,Set(__PROMO_AGENT=${EXTEN})
+  same => n,Set(CALLERID(num)=${PROMO_CLIENT_PHONE})
+  same => n,ExecIf($["${PROMO_CLIENT_PHONE:0:4}" = "9920"]?Set(CALLERID(num)=${PROMO_CLIENT_PHONE:3}))
+- same => n,Set(CALLERID(name)=Dial Up)
++ same => n,Set(CALLERID(name)=DialUp ${PROMO_EVENT_ID})
+  same => n,SIPAddHeader(Call-Info:answer-after=0)
+  same => n,SIPAddHeader(X-Dialup-Event-ID:${PROMO_EVENT_ID})
+  same => n,SIPAddHeader(X-Dialup-Phone:${PROMO_CLIENT_PHONE})
+- same => n,Dial(SIP/${EXTEN},30)
++ same => n,Dial(SIP/${EXTEN},30,U(dialup-1c-connected^${PROMO_EVENT_ID}^${DIALUP_CALL_ID}^${EXTEN}))
+  same => n,Hangup()
++
++[dialup-1c-connected]
++exten => s,1,UserEvent(DialUpClientConnected,EventID:${ARG1},CallID:${ARG2},Linkedid:${CHANNEL(linkedid)},Operator:${ARG3})
++ same => n,Return()
