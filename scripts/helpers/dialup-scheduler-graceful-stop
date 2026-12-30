@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+[[ "$(id -u)" == 0 ]] || exit 2
+pid=${1:-$(systemctl show -p MainPID dialup-scheduler.service | cut -d= -f2)}
+[[ "$pid" =~ ^[0-9]+$ ]] || exit 2
+[[ "$pid" != 0 ]] || exit 0
+kill -0 "$pid" 2>/dev/null || exit 0
+touch /run/dialup-scheduler.stop
+for ((i=0; i<280; i++)); do
+    kill -0 "$pid" 2>/dev/null || exit 0
+    sleep 1
+done
+echo "Graceful scheduler stop timed out; inspect active jobs" >&2
+exit 1

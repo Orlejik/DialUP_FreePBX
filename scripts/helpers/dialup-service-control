@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+[[ "$(id -u)" == 0 && $# == 1 ]] || exit 2
+case "$1" in
+  start) exec /usr/bin/systemctl start dialup-scheduler.service ;;
+  stop|restart) exec /usr/bin/systemctl --no-block "$1" dialup-scheduler.service ;;
+  *) exit 2 ;;
+esac

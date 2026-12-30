@@ -1,0 +1,196 @@
+dialup_app_settings	setting_key	varchar(100)
+dialup_app_settings	setting_value	varchar(255)
+dialup_app_settings	updated_at	datetime
+dialup_calls	id	bigint(20) unsigned
+dialup_calls	job_id	bigint(20) unsigned
+dialup_calls	queue_id	int(10) unsigned
+dialup_calls	extension	varchar(20)
+dialup_calls	reservation_token	varchar(64)
+dialup_calls	action_id	varchar(100)
+dialup_calls	call_id	varchar(100)
+dialup_calls	status	enum('reserved','originating','ringing','client_answered','agent_connected','ended','failed')
+dialup_calls	started_at	datetime
+dialup_calls	answered_at	datetime
+dialup_calls	connected_at	datetime
+dialup_calls	ended_at	datetime
+dialup_calls	result	varchar(50)
+dialup_calls	created_at	datetime
+dialup_calls	updated_at	datetime
+dialup_channel_pool_trunks	pool_id	int(10) unsigned
+dialup_channel_pool_trunks	trunk_id	int(11)
+dialup_channel_pool_trunks	created_at	datetime
+dialup_channel_pools	id	int(10) unsigned
+dialup_channel_pools	name	varchar(100)
+dialup_channel_pools	max_channels	int(10) unsigned
+dialup_channel_pools	enabled	tinyint(1)
+dialup_channel_pools	created_at	datetime
+dialup_channel_pools	updated_at	datetime
+dialup_channel_reservations	call_id	bigint(20) unsigned
+dialup_channel_reservations	pool_id	int(10) unsigned
+dialup_channel_reservations	queue_id	int(10) unsigned
+dialup_channel_reservations	outbound_route_id	int(11)
+dialup_channel_reservations	state	enum('reserved','active','released')
+dialup_channel_reservations	reserved_at	datetime
+dialup_channel_reservations	activated_at	datetime
+dialup_channel_reservations	released_at	datetime
+dialup_channel_reservations	updated_at	datetime
+dialup_dispatch_settings	id	tinyint(3) unsigned
+dialup_dispatch_settings	parallel_enabled	tinyint(1)
+dialup_dispatch_settings	max_workers	tinyint(3) unsigned
+dialup_dispatch_settings	max_active_calls	smallint(5) unsigned
+dialup_dispatch_settings	updated_at	datetime
+dialup_dispatch_settings_audit	id	bigint(20) unsigned
+dialup_dispatch_settings_audit	changed_at	timestamp
+dialup_dispatch_settings_audit	admin_username	varchar(128)
+dialup_dispatch_settings_audit	details	text
+dialup_engine_action_log	id	bigint(20) unsigned
+dialup_engine_action_log	created_at	timestamp
+dialup_engine_action_log	finished_at	timestamp
+dialup_engine_action_log	admin_username	varchar(128)
+dialup_engine_action_log	action	varchar(16)
+dialup_engine_action_log	status	varchar(16)
+dialup_engine_action_log	details	varchar(255)
+dialup_group_settings	group_id	int(10) unsigned
+dialup_group_settings	enabled	tinyint(1)
+dialup_group_settings	max_attempts_per_day	int(10) unsigned
+dialup_group_settings	retry_at_end	tinyint(1)
+dialup_group_settings	wrapup_seconds	int(10) unsigned
+dialup_group_settings	updated_at	datetime
+dialup_group_settings	start_time	time
+dialup_group_settings	end_time	time
+dialup_group_settings	start_day	tinyint(3) unsigned
+dialup_group_settings	end_day	tinyint(3) unsigned
+dialup_import_files_v02	source_file	varchar(190)
+dialup_import_files_v02	checksum	char(64)
+dialup_import_files_v02	group_id	int(10) unsigned
+dialup_import_files_v02	list_date	date
+dialup_import_files_v02	row_count	int(10) unsigned
+dialup_import_files_v02	imported_at	datetime
+dialup_job_action_log	id	bigint(20) unsigned
+dialup_job_action_log	job_id	bigint(20) unsigned
+dialup_job_action_log	queue_id	int(10) unsigned
+dialup_job_action_log	admin_username	varchar(128)
+dialup_job_action_log	action	varchar(16)
+dialup_job_action_log	old_status	varchar(16)
+dialup_job_action_log	new_status	varchar(16)
+dialup_job_action_log	created_at	timestamp
+dialup_jobs	id	bigint(20) unsigned
+dialup_jobs	source_file	varchar(190)
+dialup_jobs	group_id	int(10) unsigned
+dialup_jobs	event_id	varchar(64)
+dialup_jobs	phone	varchar(32)
+dialup_jobs	list_date	date
+dialup_jobs	status	enum('pending','reserved','calling','completed','failed','cancelled')
+dialup_jobs	attempts_today	int(10) unsigned
+dialup_jobs	attempts_total	int(10) unsigned
+dialup_jobs	last_attempt_at	datetime
+dialup_jobs	next_attempt_at	datetime
+dialup_jobs	created_at	datetime
+dialup_jobs	updated_at	datetime
+dialup_jobs_legacy_archive	id	bigint(20) unsigned
+dialup_jobs_legacy_archive	source_file	varchar(190)
+dialup_jobs_legacy_archive	group_id	int(10) unsigned
+dialup_jobs_legacy_archive	event_id	varchar(64)
+dialup_jobs_legacy_archive	phone	varchar(32)
+dialup_jobs_legacy_archive	list_date	date
+dialup_jobs_legacy_archive	status	enum('pending','reserved','calling','completed','failed','cancelled')
+dialup_jobs_legacy_archive	attempts_today	int(10) unsigned
+dialup_jobs_legacy_archive	attempts_total	int(10) unsigned
+dialup_jobs_legacy_archive	last_attempt_at	datetime
+dialup_jobs_legacy_archive	next_attempt_at	datetime
+dialup_jobs_legacy_archive	created_at	datetime
+dialup_jobs_legacy_archive	updated_at	datetime
+dialup_managed_queue_audit	id	bigint(20) unsigned
+dialup_managed_queue_audit	queue_id	int(10) unsigned
+dialup_managed_queue_audit	action	enum('add','remove')
+dialup_managed_queue_audit	changed_by	varchar(100)
+dialup_managed_queue_audit	changed_at	datetime
+dialup_managed_queues	queue_id	int(10) unsigned
+dialup_managed_queues	is_managed	tinyint(1)
+dialup_managed_queues	added_at	datetime
+dialup_managed_queues	updated_at	datetime
+dialup_operator_audit	id	bigint(20) unsigned
+dialup_operator_audit	queue_id	varchar(20)
+dialup_operator_audit	extension	varchar(20)
+dialup_operator_audit	old_enabled	tinyint(1)
+dialup_operator_audit	new_enabled	tinyint(1)
+dialup_operator_audit	changed_by	varchar(190)
+dialup_operator_audit	changed_at	datetime
+dialup_operator_settings	id	int(10) unsigned
+dialup_operator_settings	queue_id	varchar(20)
+dialup_operator_settings	extension	varchar(20)
+dialup_operator_settings	enabled	tinyint(1)
+dialup_operator_settings	updated_at	datetime
+dialup_operator_state	extension	varchar(20)
+dialup_operator_state	state	enum('reserved','calling','wrapup')
+dialup_operator_state	job_id	bigint(20) unsigned
+dialup_operator_state	queue_id	int(10) unsigned
+dialup_operator_state	reservation_token	varchar(64)
+dialup_operator_state	reserved_at	datetime
+dialup_operator_state	reservation_expires_at	datetime
+dialup_operator_state	call_id	varchar(100)
+dialup_operator_state	wrapup_until	datetime
+dialup_operator_state	updated_at	datetime
+dialup_pending_completions	call_id	bigint(20) unsigned
+dialup_pending_completions	reservation_token	varchar(64)
+dialup_pending_completions	result	varchar(50)
+dialup_pending_completions	event_received_at	datetime
+dialup_pending_completions	applied_at	datetime
+dialup_pending_completions	created_at	datetime
+dialup_pending_completions	updated_at	datetime
+dialup_queue_audit	id	bigint(20) unsigned
+dialup_queue_audit	old_queue_id	int(10) unsigned
+dialup_queue_audit	new_queue_id	int(10) unsigned
+dialup_queue_audit	changed_by	varchar(100)
+dialup_queue_audit	changed_at	datetime
+dialup_queue_dispatch_settings	queue_id	int(10) unsigned
+dialup_queue_dispatch_settings	priority	tinyint(3) unsigned
+dialup_queue_dispatch_settings	max_active_calls	smallint(5) unsigned
+dialup_queue_dispatch_settings	updated_at	datetime
+dialup_queue_routing	queue_id	int(10) unsigned
+dialup_queue_routing	outbound_route_id	int(11)
+dialup_queue_routing	channel_pool_id	int(10) unsigned
+dialup_queue_routing	max_concurrent_calls	int(10) unsigned
+dialup_queue_routing	routing_enabled	tinyint(1)
+dialup_queue_routing	created_at	datetime
+dialup_queue_routing	updated_at	datetime
+dialup_queue_source_events	id	bigint(20) unsigned
+dialup_queue_source_events	queue_id	int(10) unsigned
+dialup_queue_source_events	source_key	varchar(190)
+dialup_queue_source_events	action	varchar(32)
+dialup_queue_source_events	result	varchar(32)
+dialup_queue_source_events	error_code	varchar(64)
+dialup_queue_source_events	created_at	datetime
+dialup_queue_sources	queue_id	int(10) unsigned
+dialup_queue_sources	enabled	tinyint(1)
+dialup_queue_sources	uri_ciphertext	text
+dialup_queue_sources	uri_display	varchar(255)
+dialup_queue_sources	update_period_seconds	int(10) unsigned
+dialup_queue_sources	delete_after_import	tinyint(1)
+dialup_queue_sources	last_checked_at	datetime
+dialup_queue_sources	last_imported_at	datetime
+dialup_queue_sources	last_deleted_at	datetime
+dialup_queue_sources	last_error_code	varchar(64)
+dialup_queue_sources	updated_by	varchar(128)
+dialup_queue_sources	updated_at	datetime
+dialup_user_queue_permissions	username	varchar(190) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+dialup_user_queue_permissions	queue_id	int(10) unsigned
+dialup_user_queue_permissions	can_view_history	tinyint(1)
+dialup_user_queue_permissions	can_manage_jobs	tinyint(1)
+dialup_user_queue_permissions	can_add_number	tinyint(1)
+dialup_user_queue_permissions	can_add_duplicate	tinyint(1)
+dialup_user_queue_permissions	created_at	datetime
+dialup_user_queue_permissions	updated_at	datetime
+dialup_user_queue_permissions_audit	id	bigint(20) unsigned
+dialup_user_queue_permissions_audit	admin_username	varchar(190) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+dialup_user_queue_permissions_audit	target_username	varchar(190) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+dialup_user_queue_permissions_audit	queue_id	int(10) unsigned
+dialup_user_queue_permissions_audit	old_view_history	tinyint(1)
+dialup_user_queue_permissions_audit	new_view_history	tinyint(1)
+dialup_user_queue_permissions_audit	old_manage_jobs	tinyint(1)
+dialup_user_queue_permissions_audit	new_manage_jobs	tinyint(1)
+dialup_user_queue_permissions_audit	old_add_number	tinyint(1)
+dialup_user_queue_permissions_audit	new_add_number	tinyint(1)
+dialup_user_queue_permissions_audit	old_add_duplicate	tinyint(1)
+dialup_user_queue_permissions_audit	new_add_duplicate	tinyint(1)
+dialup_user_queue_permissions_audit	changed_at	datetime

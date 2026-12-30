@@ -1,0 +1,1 @@
+asterisk ALL=(root) NOPASSWD: /usr/local/sbin/dialup-service-control start, /usr/local/sbin/dialup-service-control stop, /usr/local/sbin/dialup-service-control restart

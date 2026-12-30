@@ -1,48 +1,73 @@
 # Архитектура Dial Up 2.0
 
-## Общая схема
+Состояние рабочего кода: 29.12.2026. Среда: FreePBX 16 / Asterisk 16.30.0 / PHP 7.4 / MariaDB 5.5.65.
 
-```mermaid
-flowchart TD
-  A[Администратор / оператор] --> B[GUI FreePBX page.dialup.php]
-  F[CSV в FTP папке очереди] --> I[Importer V03]
-  B --> D[(MariaDB dialup_*)]
-  I --> D
-  S[Scheduler / Dispatch Router] --> E[Engine / Workers]
-  D --> S
-  E --> AMI[Asterisk AMI / телефонная инфраструктура]
-  AMI --> L[AMI Listener V08]
-  L --> D
-  D --> M[Monitoring / Call History]
-  R1[FTP Recovery] --> D
-  R2[Stale Call Recovery] --> D
-  T[Live Channels Timer] --> M
+## Поток данных
+
+```text
+1C → FTP CSV → Importer V03 → dialup_jobs (pending)
+                                   ↓
+FreePBX UI → настройки / ACL → Scheduler → Dispatch Router
+                                   ↓
+                     Worker(s) + QueueStatus + ExtensionState
+                                   ↓
+                     SIPshowpeer → reservation → SIP recheck
+                                   ↓
+                     AMI Originate → Local/...@from-internal/n
+                         client leg ;2 (dialup-ID-b)
+                         agent leg  ;1 (dialup-ID-a)
+                                   ↓
+              from-promo-agent → SIP/operator → UserEvent
+                                   ↓
+                    AMI Listener V08 → completion → wrapup
+                                   ↓
+              Recovery cron if needed + CDR metadata → 1C
 ```
 
-Схема логическая. Отдельные модули могут вызывать другие файлы и функции; точные зависимости проверяются по исходникам.
+### Импорт
 
-## Ключевые блоки
+Importer V03 (importer_v03_guarded_v07.php, FTP CSV pipeline V05) запускается раз в минуту. FTP источник и период настроены по очереди; защищённая URI хранится в БД с AES-256-GCM и привязкой к queue ID. Ключ 32 байта на сервере, вне Git. Старая V02 и новая V03 не должны работать одновременно. Валидный файл сегодняшней даты проходит проверки размера, mtime, имени и содержимого. Импорт транзакционный; source_file и журнал импорта позволяют обрабатывать повторные файлы. Удаление FTP — только после подтверждённой записи и повторной проверки; quarantine/delete/recovery контролируют ошибки. FTP, не SFTP, — формат URI, реально реализованный в текущем исходнике.
 
-**GUI FreePBX:** `page.dialup.php`, `module.xml`; управление очередями, операторами, графиками, FTP-настройками и заданиями. Применяются ограничения доступа (ACL) по управляемым очередям и действиям.
+### Scheduler и распределение
 
-**Importer:** `importer_v03_guarded_v07.php` с FTP/CSV-модулями. Конфигурация FTP индивидуальна для очереди; пароль шифруется. Используются date-aware selection, защита от дублирования и отдельные процедуры восстановления. Требуется существующий ключ шифрования, который не должен быть в Git.
+scheduler_v01.sh держит flock, каждые 10 секунд очищает истёкший wrapup и запускает dispatch_router_v01.sh. Router выбирает legacy либо worker_pool_v01.sh; активная реализация — engine_v04_work.php, admission guard сериализует проверку лимитов. Учитываются настройки включения очереди, расписание, дата задания, remaining attempts, retry, enabled operators и лимиты одновременных вызовов. Включение Parallel не включает саму очередь. Для корректности под высокой нагрузкой не изменяйте лимиты без проверки.
 
-**Scheduler:** `scheduler_v01.sh` → `dispatch_router_v01.sh` → `engine_v04_work.php`; проверяет допустимость запуска задания, ограничения по очередям и доступности операторов. Точные параметры параллельной работы управляются отдельной конфигурацией.
+### SIP и резервирование
 
-**AMI Listener:** фактическая версия `ami_listener_v08_terminal_staged.php --managed-queues`; получает события каналов/вызовов и обновляет жизненный цикл задания. При запуске используется systemd drop-in, переопределяющий ExecStart базовой службы.
+Проверяются enabled operator, QueueMember Status=1, InCall=0, Paused=0 и ExtensionState Status=0. SIPshowpeer дополнительно требует корректного динамического SIP peer, IP, ненулевого порта, статуса OK и регистрации. Ошибка AMI блокирует отправку. Guard используется при выборе и повторно перед резервированием; после reserve и prepare выполняется ещё одна проверка перед mark dispatch. Если оператор стал недоступен, pre_originate_cancel_v01.php в транзакции проверяет токен и состояние, закрывает служебную запись, возвращает job в pending и освобождает оператора. Счётчики попыток не увеличиваются, Originate не выполняется. Воркеры могут перейти к другому доступному оператору только при безопасном отказе до отправки. SIP-статус не гарантирует, что телефон не отключится в следующий момент, поэтому нужен recovery.
 
-**Monitoring:** список активных звонков, `Operator Activity / Call History`, результаты, длительность, таймер live channel snapshot.
+### Lifecycle и Listener
 
-**Recovery:** `recovery_runner_v01.php --recover` — отдельная линия FTP Recovery; `recovery_runner_v01.sh` — восстановление проблемных/устаревших вызовов. Их нельзя считать взаимозаменяемыми.
+Статусы jobs: pending, reserved, calling, completed, failed, cancelled.
+Статусы calls: reserved, originating, ringing, client_answered, agent_connected, ended, failed.
+Отдельный dialup_operator_state содержит reserved/calling/wrapup (отсутствие строки — нет активной reservation). Attempts увеличиваются при принятии Originate в существующем lifecycle. Listener V08 с terminal tracker V07 отслеживает AMI события и завершение каналов; UserEvent DialUpClientConnected возникает на операторской стороне при ответе SIP и используется для корреляции. Pending completion обрабатывает гонки между событием и записью об Originate. linkedid и уникальные IDs dialup-ID-a/b не менять.
 
-## Основные состояния заданий
+### Recovery
 
-В GUI показаны `Pending`, `Reserved`, `Calling`, `Completed`, `Failed`, `Cancelled`. Это состояния обработки, а не обязательно итог разговора. Call History отдельно различает `Busy`, `Client No Answer`, `Agent No Answer`, `Completed` и другие результаты. Корректные переходы статусов определяются кодом lifecycle/recovery и схемой БД.
+Recovery Runner каждые 5 минут под flock. Stale executor V03 восстанавливает безопасные pre-dispatch состояния. Отдельный Post-Originate V05 (recovery_v05_1366) рассматривает старые client_answered без connected_at, проверяет полный CDR/CEL след, terminal time, отсутствие активных каналов и повторно проверяет DB state под блокировками. Возраст кандидата не менее 180 сек; интервал расписания 5 минут не гарантирует фиксированный срок освобождения. Неоднозначный случай требует ручного review. Вся запись результата agent_no_answer, изменение call/job/operator и pending completion выполняются атомарно. Повторное восстановление блокируется. Gate root-owned с содержимым ENABLED и закрытыми правами; при отсутствии только dry-run. Recovery не создаёт звонки.
 
-## Хранилище данных
+### CDR для 1С
 
-Основные таблицы имеют префикс `dialup_`, включая задачи, звонки, состояние операторов и источников очередей. **В исходном архиве нет полной проверенной схемы БД**: обнаружены отдельные SQL-файлы для queue sources и permissions. Перед развёртыванием необходимо подготовить отдельный чистый baseline schema, исключив реальные данные клиентов, учётные записи и секреты.
+AMI передаёт наследуемую переменную __DIALUP_CDR_USERFIELD=1C_ + event ID. Уникальный канал клиента dialup-ID-b получает CHANNEL(accountcode)=1C и CDR(userfield) до внешнего Dial в predial hook. Операторская запись dialup-ID-a специально не маркируется. Существующие правила обычных вызовов 1C_CRC64 не включены в пакет и не заменяются. CDR ANSWERED и billsec отражают клиентскую сторону, не гарантируют разговор с оператором. Для подтверждения подключения используйте dialup_calls.connected_at и result; точная длительность разговора отдельно не реализована.
 
-## Точные точки входа
+## Карта компонентов
 
-См. таблицу в корневом README. Ссылки на текущие cron/systemd-файлы необходимо проверять по файлам соответствующего окружения, а не переносить вслепую.
+| Компонент | Путь после установки |
+|---|---|
+| Scheduler / Router / Workers | /opt/dialup/scheduler_v01.sh, dispatch_router_v01.sh, worker_pool_v01.sh |
+| Engine | /opt/dialup/engine_v04_work.php |
+| AMI, SIP | /opt/dialup/ami_client.php, sip_availability_guard_v01.php, live_test.php |
+| Reservation | /opt/dialup/reservation.php, pre_originate_cancel_v01.php, call_lifecycle.php |
+| Listener | /opt/dialup/ami_listener_v08_terminal_staged.php |
+| Tracker | /opt/dialup/channel_tracker_v07_terminal_staged.php |
+| Recovery | /opt/dialup/recovery_runner_v01.sh и recovery_v05_1366/ |
+| FTP | /opt/dialup/importer_v03_guarded_v07.php, ftp_csv_pipeline_v05.php |
+| UI | /var/www/html/admin/modules/dialup/page.dialup.php |
+| Runtime config | /etc/dialup/ami.ini, queue_source.key, gates |
+| Monitoring | /run/dialup-*-status.json, heartbeat, live-channels snapshot |
+
+## База данных и безопасность
+
+26 таблиц в asterisk; структурная схема в database/schema.sql. Основные: jobs, calls, operator_state, group_settings, managed_queues, dispatch_settings, queue_dispatch_settings, pending_completions, queue source/import/recovery, ACL и audit. История вызовов хранится вне репозитория. Все таблицы InnoDB. Схема не содержит CDR/CEL и бизнес-данных; в asteriskcdrdb уже должны существовать штатные таблицы Asterisk. Для CDR recovery применяются точные indexed lookup по uniqueid; CEL по linkedid; не сканировать всю крупную таблицу.
+
+Доступ UI проверяется FreePBX и локальными permissions; включать администраторские операции только авторизованным сотрудникам. Секреты AMI/FTP не коммитить. PHP-код общается с FreePBX DB; доступ к /etc/freepbx.conf должен соответствовать штатной конфигурации. FTP не шифрует транспорт сам по себе: используйте защищённый внутренний сегмент.
